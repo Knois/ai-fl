@@ -1,0 +1,33 @@
+[project]
+name = "ai-fl"
+version = "0.1.0"
+description = "MCP server for FL Studio and VST sound design"
+requires-python = ">=3.13"
+dependencies = [
+    "mcp>=2.4,<3",
+    "cbor2>=6.3,<7",
+    "zstandard>=0.26,<1",
+    "python-rtmidi>=1.5.8,<2",
+    "numpy>=2,<3",
+    "soundfile>=0.13,<1",
+    "pedalboard>=0.9.26,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.2,<10"]
+
+[project.scripts]
+ai-fl = "ai_fl.server:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["ai_fl", "ai_fl.fl", "ai_fl.serum"]
+
+[tool.setuptools.package-data]
+"ai_fl.fl" = ["base.flp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
