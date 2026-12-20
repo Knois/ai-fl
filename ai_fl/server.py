@@ -585,9 +585,11 @@ def fl_write_project(
     patterns: Annotated[
         list[dict[str, Any]],
         Field(
-            description='Each: name, bars, notes by channel as [pitch, start, length, velocity] with the pitch as a number '
-            'or a name (C5 = 60), times in beats from the start of the pattern and velocity 0..1 (0.8), e.g. '
-            '{"name": "Verse", "bars": 2, "notes": {"Bass": [["C3", 0, 0.5, 0.8]]}}; color'
+            description='Each pattern has a name, bars, optional color and notes by channel as '
+            '[pitch, start, length, velocity]. Pitch is a number or name (C5 = 60). Times are in beats from the '
+            'pattern start. Velocity is over 0 and at most 1 (default 0.8). The writer shortens notes at the '
+            'pattern end. Use a longer pattern for sustained notes, e.g. '
+            '{"name": "Verse", "bars": 2, "notes": {"Bass": [["C3", 3.5, 1.5, 0.8]]}}'
         ),
     ],
     clips: Annotated[

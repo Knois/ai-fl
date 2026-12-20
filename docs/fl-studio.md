@@ -93,7 +93,8 @@ so `fl/render.py` links the project into a folder of its own.
   Playlist gives a bar of silence, and that plugins render at draft quality; neither was checked.
 - Two renders of one project differ a little, even in length: compare measurements, never samples.
 - A project whose samples were moved or deleted opens a window "Problems loading the project" and waits there until the
-  timeout. Channel event 196 holds the path of each sample.
+  timeout. Channel event 196 holds FL sample paths. Check [Serum's own sample paths](serum.md#stereo-multisamples)
+  inside the plugin state as well.
 - Time depends on the plugins: 4:25 of music with 12 Serums took 21 s, another project full of Serum about as long
   as it plays.
 
@@ -146,3 +147,22 @@ at 125 % is +5.6. More gain than that has to come from inside Serum (`serum.md`)
 
 Fruity Soft Clipper keeps two 32-bit numbers, threshold and post gain. `mix.soft_clip()` repeats it: the sum of stems
 put through it matched FL's own render of the whole song to 0.01 dB.
+
+The kick chain of the base ducks inserts 6-10 together with 2-4, by one curve; each of them holds three Fruity
+Balances, in slots 8 to 10. What a value of the chain does, measured on insert 2 in a render: 0.8 is 0 dB, 0.7 -2.9,
+0.6 -5.8, 0.5 -9.2, 0.4 -12.7, 0.3 -16.9, 0.2 -22.0, 0.1 -29.2, 0.05 -35.8. A part that needs another depth goes to
+an insert outside these, with a gain of its own to automate (`serum.md`: a macro on `utils`). In one recording the
+bass ducked by 15 dB and the synths by about 5: with one curve for both, the dense bars had a dark gap after every
+kick that the recording lacks.
+
+### Notes across pattern boundaries
+
+`fl_write_project` takes note starts and lengths in beats from the start of the pattern. In `flp._rows` the
+writer limits each length to `min(length, 4 * bars - start)` before rounding to ticks. In a one-bar pattern
+`[71, 3.5, 1.5, 0.8]` therefore lasts half a beat. Repeating the clip repeats the shortened note.
+
+When the key should stay down across a bar line, put both bars in one pattern and give the Playlist clip
+room for the full phrase. At 96 ticks per beat the example then lasts 144 ticks instead of 48. Read the PPQ
+of other templates as a 16-bit number at byte 12 of the file, offset 4 of the `FLhd` data. In event 224 each 24-byte note holds the start at
+offset 0 and length at offset 8, both unsigned little-endian 32-bit ticks. See `test_notes_reach_their_channels`
+in `tests/test_flp.py`. Check the rendered release separately, especially before another note of the same pitch.
