@@ -82,6 +82,8 @@ so `fl/render.py` links the project into a folder of its own.
 - It renders what is saved, with the export settings FL keeps itself (here 16-bit WAV). Others report that an empty
   Playlist gives a bar of silence, and that plugins render at draft quality; neither was checked.
 - Two renders of one project differ a little, even in length: compare measurements, never samples.
+- A project whose samples were moved or deleted opens a window "Problems loading the project" and waits there until the
+  timeout. Channel event 196 holds the path of each sample.
 - Time depends on the plugins: 4:25 of music with 12 Serums took 21 s, another project full of Serum about as long
   as it plays.
 
@@ -124,11 +126,12 @@ the first channel. Try a change to the reader on all projects at hand, in memory
 A stem is a copy of the project from which the notes and audio clips of all other channels are gone, and the master's
 effects, pan and equalizer with them. Switching the others off is not enough: automation of their mute switches them on
 again. It is turned down at the master's fader to fit a 16-bit WAV, as a compressor on an insert would answer to a
-quieter channel. One that listens to another channel hears nothing, though: such ducking is missing from a stem. Not
-handled: a master volume recorded into a pattern, and plugins that sound without notes.
+quieter channel. One that listens to another channel hears nothing, though: such ducking is missing from a stem. The
+stems of a project with audio clips add up to its own render within 0.03 dB. Not handled: a master volume recorded into
+a pattern, and plugins that sound without notes.
 
 Volume knobs share one curve, (e^2.4x - 1) / (e^2.4 - 1) with x as the share of 12800: half the way is -12.7 dB, the end
 at 125 % is +5.6. More gain than that has to come from inside Serum (`serum.md`).
 
 Fruity Soft Clipper keeps two 32-bit numbers, threshold and post gain. `mix.soft_clip()` repeats it: the sum of stems
-put through it matched FL's own render of the whole song to 0.02 dB.
+put through it matched FL's own render of the whole song to 0.01 dB.
