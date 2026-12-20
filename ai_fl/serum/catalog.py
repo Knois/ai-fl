@@ -20,6 +20,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import soundfile
+
 from .container import Preset, PresetError, read
 
 ROOT = Path(
@@ -29,6 +31,7 @@ ROOT = Path(
 # Earlier versions number some modulation targets differently.
 MIN_VERSION = 4.0
 NOISES = "Samples/Factory Non-Tonal/Noises"
+NOISE_TYPES = {".wav", ".flac", ".aif", ".aiff"}
 
 ENGINES = {0: "WTOsc", 1: "WTOsc", 2: "WTOsc", 3: "NoiseOsc", 4: "SubOsc"}
 
@@ -113,9 +116,11 @@ def _file_meta(node: dict[str, Any]) -> tuple[int, int, int] | None:
 
 def noise_meta(path: Path) -> dict[str, int]:
     """What a preset stores about a noise sample next to its name."""
-    if not (meta := _wav_meta(path)):
-        raise PresetError(f"{path.name} is not a WAV file Serum can play")
-    return _meta_dict(meta)
+    try:
+        info = soundfile.info(path)
+    except soundfile.LibsndfileError as exc:
+        raise PresetError(f"cannot read the noise sample {path.name}: {exc}") from exc
+    return _meta_dict((info.frames, info.samplerate, info.channels))
 
 
 def _wav_meta(path: Path) -> tuple[int, int, int] | None:
@@ -146,6 +151,7 @@ class _Scan:
         self.impulses: dict[str, Counter[tuple[int, int, int]]] = defaultdict(Counter)
         self.fx: dict[str, Counter[str]] = defaultdict(Counter)
         self.modules: dict[str, Counter[str]] = defaultdict(Counter)
+        self.noises: set[str] = set()
         self.files = 0
 
     def observe(self, scope: str, node: Any) -> None:
@@ -177,6 +183,8 @@ class _Scan:
                 continue
             self.observe(key.rstrip("0123456789"), engine)
             self.modules[f"{key}:engine"][json.dumps(engine, sort_keys=True)] += 1
+            if path := engine.get("relativePathToNoiseSample"):
+                self.noises.add(path.lstrip("/"))
             if (meta := _file_meta(engine)) and (path := engine.get("relativePathToWT")):
                 self.tables[path.lstrip("/")][meta] += 1
 
@@ -244,6 +252,12 @@ def load(root: Path = ROOT) -> Catalog:
     tree.update(deepcopy(identity))
     shared = {key: tree[key] for key in header if key != "hash"}
 
+    # Some presets reach for samples of other folders, with a path that starts with ../
+    noises = {name: root / NOISES / name for name in sorted(scan.noises) if (root / NOISES / name).is_file()}
+    for path in sorted((root / NOISES).rglob("*")):
+        if path.suffix.lower() in NOISE_TYPES:
+            noises[path.relative_to(root / NOISES).as_posix()] = path
+
     return Catalog(
         params=dict(scan.params),
         targets={key: ids.most_common(1)[0][0] for key, ids in scan.targets.items()},
@@ -251,5 +265,5 @@ def load(root: Path = ROOT) -> Catalog:
         impulses={k: _meta_dict(v.most_common(1)[0][0]) for k, v in scan.impulses.items()},
         fx_types={k: json.loads(v.most_common(1)[0][0]) for k, v in scan.fx.items()},
         blank=Preset(shared, tree),
-        noises={path.relative_to(root / NOISES).as_posix(): path for path in sorted((root / NOISES).rglob("*.wav"))},
+        noises=noises,
     )

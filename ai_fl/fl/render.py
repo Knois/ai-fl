@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import plistlib
 import re
@@ -29,6 +30,8 @@ IDLE_AFTER_WRITING = 60.0
 
 # A channel alone, without the master's limiter, is often louder than a 16-bit WAV can hold.
 HEADROOM = 12.0
+# One step of a 16-bit WAV, after that headroom: whoever is below was muted somewhere.
+SILENT = 10 ** (HEADROOM / 20) / 2**14
 
 
 def _info(app: Path) -> dict[str, Any]:
@@ -114,31 +117,44 @@ def render(project: Path, timeout: float) -> Path:
 
 
 def stems(project: Path, wanted: list[str] | None, timeout: float) -> list[dict[str, Any]]:
-    """Render every instrument alone, or the named ones, at the level it enters the master with."""
+    """Render every channel that plays alone, or the named ones, at the level it enters the master with."""
     project = project.expanduser().resolve()
     found = flp.instruments(project)
+    if not found:
+        raise FLError(f"no channel plays in the Playlist of {project.name}")
     if missing := set(wanted or ()) - set(found.values()):
-        raise FLError(f"no instrument is named {', '.join(sorted(missing))}; there are {', '.join(found.values())}")
+        raise FLError(f"no channel named {', '.join(sorted(missing))} plays; there are {', '.join(found.values())}")
     folder = OUTPUT / f"{project.stem} stems {time.strftime('%Y-%m-%d %H.%M.%S')}"
-    folder.mkdir(parents=True)
-    result = []
+    result: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="ai-fl-") as work:
         for entry in project.parent.iterdir():
             (Path(work) / entry.name).symlink_to(entry)
         for index, name in found.items():
             if wanted and name not in wanted:
                 continue
-            output = folder / f"{re.sub(r'[/:\\\x00-\x1f]', '-', name)[:80]} {index}.wav"
-            for quieter in (HEADROOM, 2 * HEADROOM):
-                alone = Path(work) / f"ai-fl solo {index} {quieter:g}.flp"
-                flp.solo(project, alone, index, quieter)
-                wav = render(alone, timeout)
-                samples, rate = sf.read(wav, dtype="float32", always_2d=True)
-                wav.unlink()
-                peak = float(np.abs(samples).max())
-                if peak < 0.999:
-                    break
-            sf.write(output, samples * 10 ** (quieter / 20), rate, subtype="FLOAT")
-            peak_db = round(20 * float(np.log10(max(peak, 1e-9))) + quieter, 1)
-            result.append({"channel": name, "file": str(output), "peak_dbfs": peak_db})
+            try:
+                samples, rate = _alone(project, Path(work), index, timeout)
+            except FLError as exc:
+                done = ", ".join(f"{stem['channel']}: {stem.get('file', 'silent')}" for stem in result)
+                raise FLError(f"{name}: {exc}" + (f" Finished before that: {done}" if done else "")) from exc
+            peak = float(np.abs(samples).max(initial=0))
+            if peak < SILENT:
+                result.append({"channel": name, "silent": True})
+                continue
+            folder.mkdir(parents=True, exist_ok=True)
+            output = folder / f"{re.sub(r'[/:\\\x00-\x1f]', '-', name)[:80]} {index + 1}.wav"
+            sf.write(output, samples, rate, subtype="FLOAT")
+            result.append({"channel": name, "file": str(output), "peak_dbfs": round(20 * math.log10(peak), 1)})
     return result
+
+
+def _alone(project: Path, work: Path, index: int, timeout: float) -> tuple[np.ndarray, int]:
+    for quieter in (HEADROOM, 2 * HEADROOM):
+        alone = work / f"ai-fl solo {index} {quieter:g}.flp"
+        flp.solo(project, alone, index, quieter)
+        wav = render(alone, timeout)
+        samples, rate = sf.read(wav, dtype="float32", always_2d=True)
+        wav.unlink()
+        if np.abs(samples).max(initial=0) < 0.999:
+            return samples * 10 ** (quieter / 20), rate
+    raise FLError(f"this channel exceeds full scale by more than {2 * HEADROOM:g} dB; turn it down")

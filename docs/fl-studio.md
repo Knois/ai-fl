@@ -89,11 +89,13 @@ so `fl/render.py` links the project into a folder of its own.
 
 A `.flp` written by `fl/flp.py` does what the API cannot: presets loaded inside Serum, clips in the Playlist, automation
 clips, mixer inserts. FL 26.1.3 opens and renders it. The format is undocumented and changes between versions, so new
-channels, clips and links are copies of those in a base saved by the installed FL, with other contents. `fl/base.flp` is
-the user's template without its Spire: mixer groups BASS to HATS, where "kick chain" and "snare chain" duck BASS and
-LEAD. It carries the registration data that FL writes into every project, so it is not for publishing.
+channels, clips and links are copies of those in `fl/base.flp`, with other contents. That is the user's template without
+its Spire: mixer groups BASS to HATS, where "kick chain" and "snare chain" duck BASS and LEAD and rest at 0.8. It
+carries the registration data that FL writes into every project, so it is not for publishing. Another project given as
+`base` keeps all it has but its patterns and clips, time markers and names of Playlist tracks included. New channels
+are copies of those in `base.flp` even then, as its own Serums have settings that copies would inherit.
 
-If an FL update changes the format, open `base.flp`, save it under a new name and take that as the base (not tried yet).
+If an FL update changes the format, open `base.flp`, save it under a new name and put that in its place (not tried yet).
 
 A file is `FLhd` (its last two fields: channel count, 96 ticks per beat), `FLdt` and then events: an id and a value.
 Ids from 0 have 1 byte, from 64 two, from 128 four, from 192 a length prefix. FL 26 puts a part of another form first:
@@ -101,17 +103,32 @@ keep everything before event 237 (`ed 10`) as raw bytes.
 
 | What | Where |
 | --- | --- |
-| Tempo | In the raw part: `9c`, BPM × 1000 as 32 bits, `43 01 00 09`, then 1 for song mode. In pattern mode a render holds one pattern. |
+| Tempo | In the raw part: `9c`, BPM × 1000 as 32 bits, `43` and the selected pattern as 16 bits, `09`, then 1 for song mode. In pattern mode a render holds one pattern. |
+| Time signature | In the raw part: `11 04 12 04` is 4/4 |
 | Channel | Starts at event 64 (index); 0 on or off, 203 name, 128 colour, 104 mixer insert, 132 cut group (0, or clones cut each other off) |
+| Kind of channel | 21: 0 sampler, 2 plugin, 4 audio clip, 5 automation clip |
+| Rack group | 145 in a channel: which of the names in 231 it belongs to. Every project has its own list. 146 is the one shown, -1 for all. |
 | Channel volume | Second 32-bit number of event 219; 12800 is the unchanged position of the knob below, which still adds 3 dB to the plugin |
 | Serum's sound | Event 213, chunk 53: processor state and controller state, both in the preset's envelope. Macro names live in the controller's. Chunk 52 is the VST3 class id, which tells Serum 2 from its effect version. |
-| Pattern | 65 number, 224 notes of 24 bytes; names, colours and lengths (193, 150, 164) follow after the first channel |
-| Playlist | 233, 88 bytes a clip: start, 20480, item, length, 500 - track. Item is 20480 + pattern, or the channel of an automation clip. |
+| Pattern | 65 number, 224 notes of 24 bytes; names, colours and lengths (193, 150, 164) follow after the first channel, each group behind a 65 |
+| Playlist | 233, 88 bytes a clip: start, 20480, item, length, 500 - track. Item is 20480 + pattern, or the channel of an automation or audio clip. |
 | Automation clip | A channel with points in 234, and an event 227 that links it to `0x8000 + parameter` of a channel. Serum 2's Macros 1 to 8 are 440 to 447. |
-| Playlist track | 238 (number first), 43, then 239 with its name, if it has one |
+| Mixer | 225, records of 12 bytes: 0, parameter, `0x7000` + 64 × insert + slot, value. `0x1fc0` is the volume (12800 unchanged), `0x1fc1` pan, `0x1fc2` separation, `0x1fd0` to `0x1fd2` the equalizer, `0x1f00` a slot's switch, `0x1f01` its mix. The insert numbered 501 is "Current". |
+| Automated control | Links (227) name it by that same pair, the place being the channel's number for a channel (7 is its mute) and `0x4000` for the project (5 is the tempo). 216 holds the values at the start of the song in such records. |
+| Effect | Its slot ends with event 98; 212 repeats its insert and slot, 201 is its name |
+| Playlist track | 238 (number first, byte 12 is 0 if muted), 43 (1 if it has a name), then 239 with that name |
 
-Volume knobs share one curve that is no plain formula (`KNOB` in `mix.py`): half the way is -13 dB, 125 % is +5.6. More
-gain than that has to come from inside Serum (`serum.md`).
+Do not rely on an event being there because `base.flp` has it: of 18 projects of the user, 12 lacked 252 and 253 after
+the first channel. Try a change to the reader on all projects at hand, in memory.
+
+A stem is a copy of the project from which the notes and audio clips of all other channels are gone, and the master's
+effects, pan and equalizer with them. Switching the others off is not enough: automation of their mute switches them on
+again. It is turned down at the master's fader to fit a 16-bit WAV, as a compressor on an insert would answer to a
+quieter channel. One that listens to another channel hears nothing, though: such ducking is missing from a stem. Not
+handled: a master volume recorded into a pattern, and plugins that sound without notes.
+
+Volume knobs share one curve, (e^2.4x - 1) / (e^2.4 - 1) with x as the share of 12800: half the way is -12.7 dB, the end
+at 125 % is +5.6. More gain than that has to come from inside Serum (`serum.md`).
 
 Fruity Soft Clipper keeps two 32-bit numbers, threshold and post gain. `mix.soft_clip()` repeats it: the sum of stems
 put through it matched FL's own render of the whole song to 0.02 dB.

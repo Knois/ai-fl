@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from .audio import AudioError
-from .compare import Track, audibility, band_levels, crest, decibels, level
+from .compare import EDGES, Track, band_levels, crest, decibels, error, level
 from .search import minimize
 
 MAX_PARTS = 24
@@ -19,16 +20,18 @@ REACH = 14.0
 TOTAL, LONGEST = 45.0, 1.5
 SEARCH_SECONDS = 420
 LOWEST = 0.3
+# Where the original exceeds the parts by this much more than usual, and has another tone than those
+# that play there, something is not rebuilt yet. A part this far below its own loudest does not play.
+UNCOVERED, OTHER_TONE, PAUSE = 15.0, 10.0, 30.0
+# A band that is further off than this is just wrong, and must not outweigh the others.
+FAR = 12.0
 # A part that has to move this much more than the others usually has the wrong sound.
 STANDS_OUT = 8.0
 # A part is hardly heard if moving it this far costs less than that even where it matters most.
 LOOSE, NOTICED = 4.0, 0.15
 
-# What FL's volume knobs do to the level, measured: position as a share of the unchanged one, and dB.
-KNOB = (
-    (20 / 128, -26.85), (40 / 128, -19.05), (55 / 128, -14.88), (70 / 128, -11.34), (85 / 128, -8.14),
-    (100 / 128, -5.18), (115 / 128, -2.36), (1.0, 0.0), (144 / 128, 2.83), (160 / 128, 5.59),
-)
+# The bend of FL's volume knobs, and their end as a share of the position that changes nothing.
+BEND, KNOB_END = 2.4, 1.25
 # Full scale of the threshold of Fruity Soft Clipper, and its post gain when it changes nothing.
 FULL = 128
 
@@ -49,8 +52,12 @@ def clipper_settings(threshold: float, output_db: float) -> tuple[int, int]:
 
 
 def knob(db: float) -> float:
-    """The position of a volume knob that changes the level by this much."""
-    return float(np.interp(db, [level for _, level in KNOB], [place for place, _ in KNOB]))
+    """The position of a volume knob that changes the level by this much, or its end if that is less."""
+    return min(math.log1p(10 ** (db / 20) * math.expm1(BEND)) / BEND, KNOB_END)
+
+
+def knob_db(place: float) -> float:
+    return 20 * math.log10(math.expm1(BEND * place) / math.expm1(BEND)) if place > 0 else -math.inf
 
 
 @dataclass
@@ -64,43 +71,80 @@ class _Passage:
     level: float
 
 
-def _passages(original: Track, parts: list[Track]) -> list[_Passage]:
-    """Stretches from all over the recording, among them the loudest ones of every part."""
-    length = min(original.grid.bar, LONGEST)
-    end = math.ceil(min(original.bars, max(part.bars for part in parts)) - 0.05)
-    bars = range(1, max(end, 2))
-    heard = [bar for bar in bars if level(original.piece(original.grid.time(bar), length)) > -50]
-    if not heard:
-        raise AudioError("the original is silent where the parts play")
+def _passages(original: Track, parts: dict[str, Callable[[], Track]]) -> tuple[list[_Passage], int, list[int]]:
+    """Stretches of every bar, all over the song, and among them the loudest ones of every part.
+
+    Also the parts' sample rate, and the bars in which only the original plays: nothing there
+    tells how loud a part should be.
+    """
+    bar = original.grid.bar
+    share = 1 / math.ceil(bar / LONGEST)
+    length = share * bar
+    if original.bars < 1 + share:
+        raise AudioError("the original ends before its first bar does; check first_beat")
+    bars = 1 + share * np.arange(math.floor((original.bars - 0.98) / share))
+    target = np.array([level(original.piece(original.grid.time(at), length)) for at in bars])
+    # Each part is opened, measured and dropped: together, long stems do not fit into memory.
+    own, rates = np.empty((len(parts), len(bars))), set()
+    for index, (name, opened) in enumerate(parts.items()):
+        part = opened()
+        rates.add(part.rate)
+        own[index] = [level(part.piece(part.grid.time(at), length)) for at in bars]
+        if own[index].max() < -90:
+            raise AudioError(f"{name} is silent in the {bars[-1] + share - 1:g} bars of the original; leave it out")
+    if len(rates) > 1:
+        raise AudioError("the parts must have one sample rate")
+    rate = rates.pop()
+    ours = decibels((10 ** (own / 10)).sum(axis=0))
+    heard = target > -50
+    plays = own > own.max(axis=1, keepdims=True) - PAUSE
+    if not (heard & plays.any(axis=0)).any():
+        raise AudioError("the original is silent where the parts play; check first_beat")
+    excess = target - ours
+    missing = heard & (excess > np.median(excess[heard & plays.any(axis=0)]) + UNCOVERED)
+    asked = np.flatnonzero(missing)
+    if len(asked):
+        # A part that plays there but is far too quiet has the tone of the original all the same.
+        powers = np.zeros((len(asked), 2, len(EDGES) - 1))
+        for index, opened in enumerate(parts.values()):
+            part = opened()
+            for number in np.flatnonzero(plays[index, asked]):
+                powers[number] += 10 ** (band_levels(part.piece(part.grid.time(bars[asked[number]]), length), rate) / 10)
+        for at, tone in zip(asked, decibels(powers)):
+            wanted = band_levels(original.piece(original.grid.time(bars[at]), length), original.rate)
+            missing[at] = error(wanted, tone + wanted.max() - tone.max()) > OTHER_TONE
+    usable = np.flatnonzero(heard & ~missing)
     count = max(1, int(TOTAL / length))
-    chosen = {heard[i] for i in np.linspace(0, len(heard) - 1, min(count, len(heard))).astype(int)}
-    for part in parts:
-        levels = [level(part.piece(part.grid.time(bar), length)) for bar in heard]
-        chosen |= {heard[i] for i in np.argsort(levels)[::-1][:2]}
+    chosen = {usable[i] for i in np.linspace(0, len(usable) - 1, min(count, len(usable))).astype(int)}
+    for levels in own:
+        chosen |= set(usable[np.argsort(levels[usable])[::-1][:2]])
+    places = bars[sorted(chosen)]
+
+    frames = round(length * rate)
+    sounds = np.empty((len(places), len(parts), frames, 2), np.float32)
+    powers = np.empty((len(places), len(parts), 2, len(EDGES) - 1))
+    for index, opened in enumerate(parts.values()):
+        part = opened()
+        for number, at in enumerate(places):
+            piece = part.piece(part.grid.time(at), length)
+            sounds[number, index], powers[number, index] = piece, 10 ** (band_levels(piece, rate) / 10)
     result = []
-    for bar in sorted(chosen):
-        target = original.piece(original.grid.time(bar), length)
-        pieces = [part.piece(part.grid.time(bar), length) for part in parts]
-        powers = [10 ** (band_levels(p, part.rate) / 10) for p, part in zip(pieces, parts)]
-        stacked = np.stack(pieces).astype(np.float32)
-        result.append(_Passage(stacked, np.stack(powers), band_levels(target, original.rate), crest(target), level(target)))
-    return result
+    for number, at in enumerate(places):
+        piece = original.piece(original.grid.time(at), length)
+        wanted = band_levels(piece, original.rate)
+        result.append(_Passage(sounds[number], powers[number], wanted, crest(piece), level(piece)))
+    return result, rate, sorted({int(at + 0.001) for at in bars[missing]})
 
 
-def _far(levels: np.ndarray, wanted: np.ndarray) -> float:
-    weights = audibility(wanted, levels)
-    return float((np.minimum(np.abs(levels - wanted), 12) * weights).sum() / weights.sum())
+def balance(original: Track, parts: dict[str, Callable[[], Track]], tries: int = 250) -> dict[str, Any]:
+    """Volume changes and clipper settings that bring the sum of the parts closest to the original.
 
-
-def balance(original: Track, parts: dict[str, Track], tries: int = 250) -> dict[str, Any]:
-    """Volume changes and clipper settings that bring the sum of the parts closest to the original."""
+    The parts are functions that open a track, as all of them at once may be too much.
+    """
     if not 1 <= len(parts) <= MAX_PARTS:
         raise AudioError(f"give 1 to {MAX_PARTS} parts")
-    if len({part.rate for part in parts.values()}) > 1:
-        raise AudioError("the parts must have one sample rate")
-    tracks, rate = list(parts.values()), next(iter(parts.values())).rate
-    passages = _passages(original, tracks)
-    size = len(tracks)
+    passages, rate, uncovered = _passages(original, parts)
+    size = len(parts)
 
     def gains(point: np.ndarray) -> np.ndarray:
         return (point[:size] - 0.5) * 2 * REACH
@@ -109,11 +153,12 @@ def balance(original: Track, parts: dict[str, Track], tries: int = 250) -> dict[
     # thousands of mixes can be tried without touching a sample.
     powers = np.stack([p.bands for p in passages])
     wanted = np.stack([p.wanted for p in passages])
-    base = float(np.mean(wanted.max(axis=(1, 2)) - 10 * np.log10(powers.sum(axis=1).max(axis=(1, 2)))))
+    base = float(np.median(wanted.max(axis=(1, 2)) - 10 * np.log10(powers.sum(axis=1).max(axis=(1, 2)))))
 
     def rough(point: np.ndarray) -> float:
         mixed = decibels(np.einsum("p,bpsk->bsk", 10 ** ((gains(point) + base) / 10), powers))
-        return float(np.mean([_far(a, b) for a, b in zip(mixed, wanted)])) + 0.02 * float(np.abs(gains(point)).mean())
+        apart = float(np.mean([error(b, a, FAR) for a, b in zip(mixed, wanted)]))
+        return apart + 0.02 * float(np.abs(gains(point)).mean())
 
     _, start, _ = minimize(rough, np.full(size, 0.5), 400 * size, spread=0.25)
 
@@ -121,13 +166,14 @@ def balance(original: Track, parts: dict[str, Track], tries: int = 250) -> dict[
         factors = 10 ** ((changes + drive) / 20)
         return [soft_clip(np.einsum("p,pfc->fc", factors, p.parts), threshold) for p in passages]
 
-    def rated(sounds: list[np.ndarray]) -> tuple[np.ndarray, float, float]:
-        """The loss of every passage, the mean band error and the gain that gives the original's level."""
+    def rated(sounds: list[np.ndarray], output: float | None = None) -> tuple[np.ndarray, float, float]:
+        """The loss of every passage, the mean band error and the output, by default the one that gives the original's level."""
         levels = [level(sound) for sound in sounds]
-        output = float(np.mean([p.level - own for p, own in zip(passages, levels)]))
+        if output is None:
+            output = float(np.median([p.level - own for p, own in zip(passages, levels)]))
         errors, losses = [], []
         for sound, own, passage in zip(sounds, levels, passages):
-            errors.append(_far(band_levels(sound, rate) + output, passage.wanted))
+            errors.append(error(passage.wanted, band_levels(sound, rate) + output, FAR))
             losses.append(
                 errors[-1] + 0.35 * abs(crest(sound) - passage.crest) + 0.3 * abs(own + output - passage.level)
             )
@@ -138,7 +184,9 @@ def balance(original: Track, parts: dict[str, Track], tries: int = 250) -> dict[
         return gains(point), drive, LOWEST + point[size + 1] * (1 - LOWEST)
 
     def loss(point: np.ndarray) -> float:
-        return float(rated(mixed(*settings(point)))[0].mean())
+        losses, _, output = rated(mixed(*settings(point)))
+        # The knob of the clipper ends there.
+        return float(losses.mean()) + max(0.0, output - knob_db(KNOB_END))
 
     before = rated(mixed(np.zeros(size), 0, 1))[1]
     # The parts may already stand where they belong.
@@ -147,14 +195,15 @@ def balance(original: Track, parts: dict[str, Track], tries: int = 250) -> dict[
     # The threshold matters least to the loss and lags behind the levels.
     along = [np.append(best[:-1], place) for place in np.linspace(0, 1, 15)]
     changes, drive, threshold = settings(min([best, *along], key=loss))
-    reached = rated(mixed(changes, drive, threshold))[0]
+    reached, _, output = rated(mixed(changes, drive, threshold))
     loose = []
     for index, name in enumerate(parts):
         moved = []
         for step in (-LOOSE, LOOSE):
             other = changes.copy()
             other[index] += step
-            rise = np.sort(rated(mixed(other, drive, threshold))[0] - reached)
+            # At the same output: another one would make up for a part that is heard alone.
+            rise = np.sort(rated(mixed(other, drive, threshold), output)[0] - reached)
             moved.append(float(rise[-3:].mean()))
         if max(moved) < NOTICED:
             loose.append(name)
@@ -162,13 +211,16 @@ def balance(original: Track, parts: dict[str, Track], tries: int = 250) -> dict[
     unsure = np.array([name in loose for name in parts])
     middle = float(np.median(changes[~unsure])) if not unsure.all() else 0.0
     changes = np.where(unsure, middle, changes)
-    _, error, output = rated(mixed(changes, drive, threshold))
+    sounds = mixed(changes, drive, threshold)
+    output = min(rated(sounds)[2], knob_db(KNOB_END))
+    _, after, _ = rated(sounds, output)
     changes, middle = changes + drive, middle + drive
     return {
         "change_db": {name: round(float(change), 1) for name, change in zip(parts, changes)},
         "master": {"threshold": round(float(threshold), 3), "output_db": round(output, 1)},
-        "error_db": round(error, 2),
+        "error_db": round(after, 2),
         "error_before_db": round(before, 2),
         "stands_out": [name for name, change in zip(parts, changes) if abs(change - middle) > STANDS_OUT],
         "hardly_heard": loose,
+        "bars_without_parts": uncovered,
     }

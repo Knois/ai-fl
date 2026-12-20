@@ -1,12 +1,17 @@
 """Projects written by flp.py, taken apart again byte by byte. FL itself is not started."""
 
+import math
 import re
 import struct
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import soundfile as sf
+from mcp.server.mcpserver.exceptions import ToolError
 
+from ai_fl import mix, server
 from ai_fl.fl import flp, render
 from ai_fl.fl.bridge import FLError
 from ai_fl.fl.flp import BASE, File, Parts
@@ -60,8 +65,81 @@ def written(tmp_path):
     return run
 
 
+@pytest.fixture
+def changed(tmp_path):
+    """A copy of a project whose events went through a function."""
+
+    def run(path, change, raw=lambda raw: raw):
+        file = File.load(path)
+        file.raw, file.events = raw(file.raw), change(file.events)
+        output = tmp_path / f"{len(list(tmp_path.iterdir()))} changed.flp"
+        file.save(output)
+        return output
+
+    return run
+
+
+def with_channel(path, name, **events):
+    """A change for `changed`: other events for one channel, None to take one away. Names are those in flp."""
+
+    def change(all_events):
+        result, inside = [], False
+        wanted = {getattr(flp, kind): value for kind, value in events.items()}
+        index = named(path)[name][0]
+        for kind, value in all_events:
+            if kind in (flp.CHANNEL, flp.ARRANGEMENT):
+                inside = kind == flp.CHANNEL and value == struct.pack("<H", index)
+            if inside and kind in wanted:
+                value = wanted[kind]
+            if value is not None:
+                result.append((kind, value))
+        return result
+
+    return change
+
+
 def named(path):
     return {flp._words(flp._get(b, flp.NAME) or b""): (i, b) for i, b in enumerate(Parts.of(File.load(path)).channels)}
+
+
+def controls(path, kind=flp.MIXER):
+    """Values by (parameter, place) of the mixer, or those at the start of the song."""
+    return {record[1:3]: record[3] for record in struct.iter_unpack("<IHHi", flp._get(File.load(path).events, kind))}
+
+
+def with_controls(wanted, kind=flp.MIXER):
+    """A change for `changed`: puts records behind the others, or values into those there are."""
+
+    def change(events):
+        records = {r[1:3]: r for r in struct.iter_unpack("<IHHi", flp._get(events, kind))}
+        records |= {key: (0, *key, value) for key, value in wanted.items()}
+        return [(k, b"".join(struct.pack("<IHHi", *r) for r in records.values()) if k == kind else v) for k, v in events]
+
+    return change
+
+
+def links(path):
+    """(channel of the clip, parameter, place) of every automated control."""
+    return [struct.unpack_from("<2xH4xHH", v) for k, v in File.load(path).events if k == flp.LINK]
+
+
+def with_link(clip, parameter, place):
+    def change(events):
+        at = next(i for i, (kind, _) in enumerate(events) if kind == flp.LINK)
+        link = struct.pack("<HHIHH", 0, clip, 0, parameter, place) + events[at][1][12:]
+        return [*events[:at], (flp.LINK, link), *events[at:]]
+
+    return change
+
+
+def song_mode(path):
+    """Whether FL would render the Playlist, and not one pattern."""
+    return re.search(rb"\x9c....\x43..\x09(.)", File.load(path).raw, re.DOTALL)[1] == b"\1"
+
+
+def decibels(place):
+    """What a knob at this place does to the level, 12800 being 0 dB."""
+    return 20 * math.log10((math.exp(2.4 * place / 12800) - 1) / (math.exp(2.4) - 1))
 
 
 def playlist(path):
@@ -163,7 +241,8 @@ def test_gain_the_fader_lacks_is_added_inside_serum(written):
     assert not chains[0]
     levels = [unit["FXUtils"]["plainParams"] for unit in chains[1]]
     added = sum(40 * np.log10(next(iter(p.values())) / 0.5) for p in levels)
-    assert added + flp.fader_db(flp._level(channels["Lead"][1])) == pytest.approx(15, abs=0.05)
+    # The fader at rest adds 3 dB to what Serum puts out.
+    assert added + decibels(flp._level(channels["Lead"][1])) + 3.01 == pytest.approx(15, abs=0.01)
     assert flp._get(channels["Lead"][1], flp.INSERT) == b"\x08\0"
     assert flp._get(channels["Bass"][1], flp.COLOR) == bytes.fromhex("4d3cb300")
     assert all(flp._get(channels[name][1], flp.CUT_GROUP) == bytes(4) for name in ("Bass", "Lead"))
@@ -186,21 +265,238 @@ def test_master_clipper_only_when_asked_for(written):
 
 
 def test_track_names_also_where_there_was_none(written):
-    events, names, number = File.load(written()[0]).events, {}, 0
+    events, names, flagged, number = File.load(written()[0]).events, {}, set(), 0
     for kind, value in events:
         if kind == flp.TRACK:
             (number,) = struct.unpack_from("<I", value)
+        elif kind == flp.TRACK_FLAG and value == b"\1":
+            flagged.add(number)
         elif kind == flp.TRACK_NAME:
             assert number not in names
             names[number] = flp._words(value)
     assert (names[3], names[24]) == ("Bass line", "Бас") and names[11] == "KICK"
+    assert flagged == set(names)
+
+
+NEXT = {
+    "channels": [{"name": "Pad", "preset": None, "insert": 6}],
+    "patterns": [{"name": "Pad", "bars": 1, "notes": {"Pad": [[60, 0, 4]]}}],
+    "clips": [{"pattern": "Pad", "track": 5, "bar": 2}],
+    "automation": None,
+    "tracks": None,
+    "master": None,
+}
+
+
+def following(**changes):
+    """A song for a base that has the channels of song() already."""
+    wanted = {**NEXT, **changes}
+    return song(**{**wanted, "channels": [channel | {"preset": sound("NR Pad")} for channel in wanted["channels"]]})
 
 
 def test_a_written_project_can_be_the_next_base(written, tmp_path):
     first, _ = written()
-    result = flp.write(tmp_path / "second.flp", **song(base=first, automation=None))
-    assert [c["name"] for c in result["channels"]] == ["Bass", "Lead", "Lead"]
-    assert (result["patterns"], result["clips"]) == (2, 4)
+    result = flp.write(tmp_path / "second.flp", **following(base=first))
+    assert [c["name"] for c in result["channels"]] == ["Bass", "Lead", "Pad"]
+    assert (result["patterns"], result["notes"], result["clips"]) == (1, 1, 1)
+    before, after = named(first), named(tmp_path / "second.flp")
+    assert all(after[name] == before[name] for name in before)
+    assert states(after["Pad"][1])[0][1] == processor_tree(sound("NR Pad"))
+    # Nobody asked for another clipper, so the base keeps its own.
+    assert master_effects(tmp_path / "second.flp") == master_effects(first)
+
+
+def test_the_first_channel_of_the_base_may_lack_what_fl_adds_there(written, changed, tmp_path):
+    base = changed(written()[0], lambda events: [e for e in events if e[0] not in (252, 253)])
+    result = flp.write(tmp_path / "second.flp", **following(base=base))
+    assert (result["patterns"], result["notes"], result["clips"]) == (1, 1, 1)
+
+
+def test_the_base_may_have_any_pattern_selected(changed, tmp_path):
+    def select(raw):
+        return re.sub(rb"(\x9c....\x43)\x01\x00", lambda found: found[1] + b"\x07\x00", raw, flags=re.DOTALL)
+
+    base = changed(BASE, lambda events: events, select)
+    flp.write(tmp_path / "song.flp", **song(base=base))
+    assert re.search(rb"\x9c(....)\x43\x01\x00\x09\x01", File.load(tmp_path / "song.flp").raw, re.DOTALL)
+
+
+def test_the_base_must_be_in_four_four(changed, tmp_path):
+    base = changed(BASE, lambda events: events, lambda raw: raw.replace(b"\x11\x04\x12\x04", b"\x11\x03\x12\x04"))
+    with pytest.raises(FLError, match="4/4"):
+        flp.write(tmp_path / "song.flp", **song(base=base))
+
+
+def test_new_channels_inherit_nothing_from_the_serum_of_the_base(written, changed, tmp_path):
+    first, _ = written()
+    off = with_channel(first, "Bass", CHANNEL_ON=b"\0", LEVELS=struct.pack("<6i", 0, 100, 0, 256, 0, 0))
+    flp.write(tmp_path / "next.flp", **following(base=changed(first, off)))
+    channels = named(tmp_path / "next.flp")
+    assert flp._get(channels["Bass"][1], flp.CHANNEL_ON) == b"\0"
+    assert flp._get(channels["Pad"][1], flp.CHANNEL_ON) == b"\1"
+    assert flp._get(channels["Pad"][1], flp.LEVELS) == flp._get(named(written(
+        channels=[{"name": "Pad", "preset": sound("NR Pad")}], patterns=[], clips=[], automation=None
+    )[0])["Pad"][1], flp.LEVELS)
+
+
+def test_the_base_needs_neither_serum_nor_automation(changed, tmp_path):
+    def only_the_first(events):
+        starts = [i for i, (kind, _) in enumerate(events) if kind == flp.CHANNEL]
+        end = next(i for i, (kind, _) in enumerate(events) if kind == flp.ARRANGEMENT)
+        return [e for e in events[: starts[1]] if e[0] != flp.LINK] + events[end:]
+
+    base = changed(BASE, only_the_first)
+    automation = [{"name": "Opens", "channel": "Lead", "macro": 1, "track": 9, "points": [[1, 0], [2, 1]]}]
+    result = flp.write(tmp_path / "song.flp", **song(base=base, automation=automation))
+    assert list(named(tmp_path / "song.flp")) == ["", "Bass", "Lead", "Opens"]
+    assert result["clips"] == 5
+
+
+def test_a_clipper_of_the_base_is_set_and_not_doubled(written, tmp_path):
+    first, _ = written()
+    flp.write(tmp_path / "next.flp", **following(base=first, master={"threshold": 1, "output_db": 0}))
+    assert master_effects(tmp_path / "next.flp") == [(flp.CLIPPER, struct.pack("<II", 128, 128))]
+
+
+def effect(slot, name="Emphasizer"):
+    return [(flp.KIND, flp._text(name)), (flp.PLACE, struct.pack("<II", 0, slot) + bytes(44)), (flp.PLUGIN, b"state")]
+
+
+def with_effect(slot, name="Emphasizer"):
+    """A change for `changed`: something in a slot of the master."""
+
+    def change(events):
+        end = [i for i, (kind, _) in enumerate(events) if kind == flp.SLOT_END][slot]
+        return [*events[:end], *effect(slot, name), *events[end:]]
+
+    return change
+
+
+def master_slots(path):
+    """Name and stored place of the effect in every slot of the master."""
+    rest, result = Parts.of(File.load(path)).rest, {}
+    for slot, (begin, end) in enumerate(flp._slots(rest)):
+        if begin < end:
+            place = struct.unpack_from("<II", flp._get(rest[begin:end], flp.PLACE))
+            result[slot] = (flp._words(rest[begin][1]), place)
+    return result
+
+
+def test_the_clipper_goes_behind_the_effects_of_the_base(written, changed, tmp_path):
+    bare, _ = written(master=None)
+    off = with_controls({(0x1F00, 0x7004): 0, (0x1F01, 0x7004): 0, (0x1F00, 0x7003): 0})
+    base = changed(changed(bare, with_effect(3)), off)
+    flp.write(tmp_path / "next.flp", **following(base=base, master={"threshold": 0.5}))
+    assert master_slots(tmp_path / "next.flp") == {3: ("Emphasizer", (0, 3)), 4: (flp.CLIPPER, (0, 4))}
+    mixer = controls(tmp_path / "next.flp")
+    assert [mixer[0x1F00, 0x7004], mixer[0x1F01, 0x7004], mixer[0x1F00, 0x7003]] == [1, 12800, 0]
+
+
+def test_the_clipper_keeps_the_place_it_has_in_the_base(written, changed, tmp_path):
+    base = changed(written()[0], with_effect(6))
+    flp.write(tmp_path / "next.flp", **following(base=base, master={"threshold": 0.5}))
+    assert master_slots(tmp_path / "next.flp") == {0: (flp.CLIPPER, (0, 0)), 6: ("Emphasizer", (0, 6))}
+    assert master_effects(tmp_path / "next.flp")[0] == (flp.CLIPPER, struct.pack("<II", 64, 128))
+
+
+def test_a_base_without_room_for_the_clipper(written, changed, tmp_path):
+    base = changed(written(master=None)[0], with_effect(9))
+    with pytest.raises(FLError, match="holds Emphasizer.*move that up in FL and save, or leave master out"):
+        flp.write(tmp_path / "next.flp", **following(base=base, master={"threshold": 0.5}))
+
+
+def test_a_base_with_automated_tempo_and_muted_tracks(written, changed, tmp_path):
+    first = changed(written()[0], with_controls({(5, 0x4000): 99000, (0x8001, 0x7087): 77}, flp.START))
+    flp.write(tmp_path / "next.flp", **following(base=changed(first, with_muted_tracks(5, 6))))
+    start = controls(tmp_path / "next.flp", flp.START)
+    assert (start[5, 0x4000], start[0x8001, 0x7087]) == (107500, 77)
+    tracks = [value for kind, value in File.load(tmp_path / "next.flp").events if kind == flp.TRACK]
+    assert [tracks[number - 1][12] for number in (4, 5, 6)] == [1, 1, 0]
+
+
+def test_a_smaller_mixer_has_fewer_inserts(written, changed, tmp_path):
+    def small(events):
+        mixer = [r for r in struct.iter_unpack("<IHHi", flp._get(events, flp.MIXER)) if r[2] < 0x7000 + 17 * 64 or r[2] > 0xE000]
+        return [(k, b"".join(struct.pack("<IHHi", *r) for r in mixer) if k == flp.MIXER else v) for k, v in events]
+
+    base = changed(written()[0], small)
+    flp.write(tmp_path / "next.flp", **following(base=base, channels=[{"name": "Pad", "insert": 16}]))
+    with pytest.raises(FLError, match="insert of channel 'Pad' must be a whole number from 0 to 16, not 17"):
+        flp.write(tmp_path / "more.flp", **following(base=base, channels=[{"name": "Pad", "insert": 17}]))
+
+
+def test_new_channels_go_to_the_rack_group_of_their_kind(written, changed, tmp_path):
+    def groups(path):
+        return {name: struct.unpack("<i", flp._get(block, 145))[0] for name, (_, block) in named(path).items()}
+
+    assert groups(written()[0]) == {"": 1, "kick chain": 0, "snare chain": 0, "Bass": 1, "Lead": 1, "Lead opens": 0}
+
+    def regrouped(events):
+        names = [(flp.GROUP_NAME, flp._text(name)) for name in ("Audio", "Automation", "Unsorted")]
+        head, rest = events[:1], [event for event in events[1:] if event[0] != flp.GROUP_NAME]
+        shift = {flp.GROUP: lambda v: struct.pack("<i", struct.unpack("<i", v)[0] + 1), flp.SHOWN_GROUP: lambda v: b"\0" * 4}
+        return head + names + [(k, shift[k](v) if k in shift else v) for k, v in rest]
+
+    base = changed(written()[0], regrouped)
+    automation = [{"name": "Opens", "channel": "Pad", "macro": 1, "track": 9, "points": [[1, 0], [2, 1]]}]
+    flp.write(tmp_path / "next.flp", **following(base=base, automation=automation))
+    assert (groups(tmp_path / "next.flp")["Pad"], groups(tmp_path / "next.flp")["Opens"]) == (2, 1)
+    assert dict(Parts.of(File.load(tmp_path / "next.flp")).lead)[flp.SHOWN_GROUP] == b"\xff" * 4
+
+
+def test_the_header_counts_the_channels(written):
+    path, _ = written()
+    assert struct.unpack("<HHH", File.load(path).header) == (0, 6, 96)
+
+
+def test_the_base_may_count_finer(written, tmp_path):
+    file = File.load(written()[0])
+    file.header = struct.pack("<HHH", 0, 6, 192)
+    file.save(tmp_path / "fine.flp")
+    assert flp.write(tmp_path / "next.flp", **following(base=tmp_path / "fine.flp"))["bars"] == 2
+    data = flp._get(File.load(tmp_path / "next.flp").events, flp.PLAYLIST)
+    assert struct.unpack_from("<I4xI", data) == (2 * BAR, 2 * BAR)
+
+
+def test_pattern_settings_of_the_base_are_all_gone(written):
+    path, _ = written()
+    block = [kind for kind, _ in File.load(path).events]
+    assert {252, 253} & {kind for kind, _ in File.load(BASE).events} and not {252, 253} & set(block)
+
+
+def test_patterns_have_their_lengths(written):
+    lengths = [value for kind, value in File.load(written()[0]).events if kind == flp.PATTERN_LENGTH]
+    assert lengths == [struct.pack("<I", 2 * BAR), struct.pack("<I", BAR)]
+
+
+def test_several_arrangements_are_refused(written, changed, tmp_path):
+    twice = changed(written()[0], lambda events: [*events, (flp.ARRANGEMENT, b"\1\0")])
+    with pytest.raises(FLError, match="several arrangements"):
+        flp.write(tmp_path / "next.flp", **following(base=twice))
+
+
+def test_a_pattern_without_notes_is_only_named(written):
+    path, result = written(patterns=[{"name": "Empty", "bars": 4, "notes": {}}], clips=[CLIP | {"pattern": "Empty"}])
+    assert (result["patterns"], result["notes"]) == (1, 0)
+    assert not [value for kind, value in File.load(path).events if kind == flp.NOTES]
+
+
+def test_a_failed_write_leaves_nothing_behind(tmp_path):
+    def full(data):
+        raise OSError("no space left")
+
+    class FullDisk(type(tmp_path)):
+        @contextmanager
+        def open(self, mode):
+            with super().open(mode):
+                yield SimpleNamespace(write=full)
+
+    with pytest.raises(FLError, match="cannot write .*no space left"):
+        File.load(BASE).save(FullDisk(tmp_path) / "song.flp")
+    assert not list(tmp_path.iterdir())
+    (tmp_path / "file").touch()
+    with pytest.raises(FLError, match="cannot write"):
+        File.load(BASE).save(tmp_path / "file" / "song.flp")
 
 
 def test_nothing_is_ever_replaced(written, tmp_path):
@@ -213,23 +509,147 @@ def test_nothing_is_ever_replaced(written, tmp_path):
     assert path.read_bytes() == before
 
 
-def test_solo_leaves_one_instrument_and_all_automation(written, tmp_path):
+def notes(path):
+    """(pattern, channel) of every note."""
+    result, pattern = [], 0
+    for kind, value in File.load(path).events:
+        if kind == flp.PATTERN:
+            (pattern,) = struct.unpack("<H", value)
+        elif kind == flp.NOTES:
+            result += [(pattern, struct.unpack_from("<H", value, at + 6)[0]) for at in range(0, len(value), 24)]
+    return result
+
+
+def with_audio_clip(channel, track=7):
+    """A change for `changed`: an audio clip lies in the Playlist itself, without a pattern."""
+    clip = flp._clip(99, 0, channel, 384, track, None)
+    return lambda events: [(k, v + clip) if k == flp.PLAYLIST else (k, v) for k, v in events]
+
+
+def test_solo_leaves_one_channel_its_notes_and_all_automation(written, tmp_path):
     path, _ = written()
     assert flp.instruments(path) == {3: "Bass", 4: "Lead"}
     flp.solo(path, tmp_path / "solo.flp", 3, 12)
-    channels = named(tmp_path / "solo.flp")
-    assert {name: flp._get(block, flp.CHANNEL_ON) for name, (_, block) in channels.items()} == {
-        "": b"\0", "kick chain": b"\1", "snare chain": b"\1", "Bass": b"\1", "Lead": b"\0", "Lead opens": b"\1"
-    }
-    assert flp.fader_db(flp._level(channels["Bass"][1])) == pytest.approx(-18.17, abs=0.05)
+    assert notes(path) == [(1, 3), (1, 4), (1, 3), (2, 4)] and notes(tmp_path / "solo.flp") == [(1, 3), (1, 3)]
+    kinds = [kind for kind, _ in File.load(tmp_path / "solo.flp").events]
+    assert kinds[: kinds.index(flp.CHANNEL)].count(flp.PATTERN) == kinds.count(flp.NOTES) == 1
+    # Nothing but notes may differ before the mixer: effects must hear the channel as loud as ever.
+    assert Parts.of(File.load(tmp_path / "solo.flp")).channels == Parts.of(File.load(path)).channels
+    assert playlist(tmp_path / "solo.flp") == playlist(path) and links(tmp_path / "solo.flp") == links(path)
+    assert decibels(controls(tmp_path / "solo.flp")[0x1FC0, 0x7000]) == pytest.approx(-12, abs=0.01)
     assert master_effects(tmp_path / "solo.flp") == []
-    assert playlist(tmp_path / "solo.flp") == playlist(path)
-    assert [e for e in File.load(path).events if e[0] == flp.NOTES] == [
-        e for e in File.load(tmp_path / "solo.flp").events if e[0] == flp.NOTES
-    ]
+
+
+def test_solo_of_an_audio_clip(written, changed, tmp_path):
+    path = changed(written()[0], with_audio_clip(0))
+    assert flp.instruments(path) == {0: "Channel 1", 3: "Bass", 4: "Lead"}
+    for index, items in ((0, {0}), (3, set())):
+        output = tmp_path / f"solo {index}.flp"
+        flp.solo(path, output, index, 0)
+        assert {channel for _, channel in notes(output)} == {index} - {0}
+        channels = named(path)
+        chains = {channels[name][0] for name in ("kick chain", "Lead opens")}
+        assert {clip[1] for clip in playlist(output)} == {flp.PATTERN_CLIP + 1, flp.PATTERN_CLIP + 2} | chains | items
+
+
+def test_solo_plays_the_song_past_whatever_the_master_does(written, changed, tmp_path):
+    path, _ = written()
+    tone = {(parameter, 0x7000): 3000 for parameter in (0x1FC0, 0x1FC1, 0x1FC2, 0x1FD0, 0x1FD1, 0x1FD2)}
+    mixer = with_controls({**tone, (0, 0x4000): 3000, (0x1FC0, 0x7040): 3000})
+    busy = changed(path, mixer, lambda raw: raw.replace(b"\x43\x01\x00\x09\x01", b"\x43\x02\x00\x09\x00"))
+    busy = changed(busy, with_controls({(0x1FC0, 0x7000): 12800, (0x1FD1, 0x7000): 500, (7, 4): 1}, flp.START))
+    clip = named(path)["kick chain"][0]
+    for parameter, place in (*tone, (0, 0x4000), (0x1FC0, 0x7040)):
+        busy = changed(busy, with_link(clip, parameter, place))
+    flp.solo(busy, tmp_path / "solo.flp", 3, 12)
+    mixer, start = controls(tmp_path / "solo.flp"), controls(tmp_path / "solo.flp", flp.START)
+    assert all(mixer[key] == 0 for key in tone if key[0] != 0x1FC0)
+    assert mixer[0, 0x4000] == 12800 and mixer[0x1FC0, 0x7040] == 3000
+    assert decibels(mixer[0x1FC0, 0x7000]) == decibels(start[0x1FC0, 0x7000]) == pytest.approx(-12, abs=0.01)
+    assert (start[0x1FD1, 0x7000], start[7, 4]) == (0, 1)
+    assert sorted(links(tmp_path / "solo.flp")) == sorted([*links(path), (clip, 0x1FC0, 0x7040)])
+    assert (song_mode(busy), song_mode(tmp_path / "solo.flp")) == (False, True)
+    assert re.search(rb"\x9c(....)\x43", File.load(tmp_path / "solo.flp").raw, re.DOTALL)[1] == struct.pack("<I", 107500)
+
+
+def test_a_mixer_of_another_form_is_refused(written, changed, tmp_path):
+    path, _ = written()
+    for value, message in ((b"", "no master fader"), (bytes(13), "a form this tool does not know")):
+        broken = changed(path, lambda events: [(k, value if k == flp.MIXER else v) for k, v in events])
+        with pytest.raises(FLError, match=message):
+            flp.solo(broken, tmp_path / "solo.flp", 3, 12)
+    for kind in (flp.PLAYLIST, flp.NOTES):
+        longer = changed(path, lambda events: [(k, v + b"\0" if k == kind else v) for k, v in events])
+        with pytest.raises(FLError, match="of a form this tool does not know"):
+            flp.instruments(longer)
+
+
+def test_channels_without_a_name(written, changed):
+    path, _ = written()
+    sample = flp._text("%FLStudioFactoryData%\\Drums\\Clap 3.wav")
+    nameless = changed(path, with_channel(path, "Bass", NAME=None))
+    assert flp.instruments(nameless) == {3: "Channel 4", 4: "Lead"}
+
+    def sampler(events):
+        at = next(i for i, event in enumerate(events) if event == (flp.CHANNEL, b"\3\0"))
+        return [*events[: at + 1], (flp.SAMPLE, sample), *events[at + 1 :]]
+
+    assert flp.instruments(changed(nameless, sampler)) == {3: "Clap 3", 4: "Lead"}
+
+
+def test_channels_that_are_off_or_unused_are_no_instruments(written, changed):
+    path, _ = written(clips=[{"pattern": "Lead only", "track": 1, "bar": 1}])
+    assert flp.instruments(path) == {4: "Lead"}
+    off = changed(path, with_channel(path, "Lead", CHANNEL_ON=b"\0"))
+    assert flp.instruments(off) == {}
+    # One that automation switches may just have been saved in a pause.
+    assert flp.instruments(changed(off, with_link(1, 7, 3))) == {}
+    assert flp.instruments(changed(off, with_link(1, 7, 4))) == {4: "Lead"}
+
+
+def test_channels_on_muted_playlist_tracks_are_no_instruments(written, changed):
+    path, _ = written()
+    assert flp.instruments(changed(path, with_muted_tracks(3))) == {4: "Lead"}
+    assert flp.instruments(changed(path, with_muted_tracks(3, 24))) == {}
+
+
+def with_muted_tracks(*tracks):
+    def change(events):
+        wanted = {struct.pack("<I", track) for track in tracks}
+        return [(k, v[:12] + b"\0" + v[13:] if k == flp.TRACK and v[:4] in wanted else v) for k, v in events]
+
+    return change
+
+
+def test_instruments_of_one_name_are_told_apart(written, changed):
+    path, _ = written()
+    assert flp.instruments(changed(path, with_channel(path, "Lead", NAME=flp._text("Bass")))) == {3: "Bass", 4: "Bass (5)"}
+
+
+def test_clips_notes_and_curves_look_as_if_fl_wrote_them():
+    """The bytes are from projects saved by FL 26.1.3."""
+    rest = "00000000000000000000000000000000000000000000803f0000000000000000000000000000f03f00000000ffffffff0000000000000000"
+    pattern = "003000000050045000180000f0010000780040004064808000000000001800001300000" + rest[7:]
+    assert flp._clip(19, 12288, 20484, 6144, 4, 0).hex() == pattern
+    automation = "000000000050020080010000e50100007800400040648080000080bf000080bf0100000" + rest[7:]
+    assert flp._clip(1, 0, 2, 384, 15, None).hex() == automation
+    assert flp._rows("", [[60, 0, 1 / 16, 100 / 128]], 0, 4, 96)[0][2].hex() == "0000000000400000060000003c0000007800400040648080"
+    block = named(BASE)["kick chain"][1]
+    before = flp._get(block, flp.CURVE)
+    flp._with_points(block, [(0, struct.unpack_from("<d", before, 29)[0]), (4, struct.unpack_from("<d", before, 53)[0])])
+    assert flp._get(block, flp.CURVE) == before
+
+
+def test_a_link_to_a_macro_looks_as_if_fl_made_it(written):
+    # One that FL made, for clip 25 and parameter 103 of channel 0: 0000 1900 00000000 6780 0000 08000000 d5010000
+    link = [value for kind, value in File.load(written()[0]).events if kind == flp.LINK][-1]
+    assert link.hex(" ", 2) == "0000 0500 0000 0000 b981 0400 0800 0000 d501 0000"
 
 
 CLIP = {"pattern": "Both", "track": 1, "bar": 1}
+BEAT = {"name": "P", "bars": 1, "notes": {"Bass": [[60, 0, 1]]}}
+TURN = {"name": "A", "channel": "Bass", "macro": 1, "track": 1, "points": [[1, 0], [2, 1]]}
+CHAIN = {"name": "kick chain", "track": 1, "points": [[1, 0], [2, 1]]}
 
 
 @pytest.mark.parametrize(
@@ -243,16 +663,110 @@ CLIP = {"pattern": "Both", "track": 1, "bar": 1}
         ({"clips": [CLIP | {"pattern": "Solo"}]}, "wants the pattern 'Solo'"),
         ({"clips": [CLIP | {"track": 0}]}, "Playlist track"),
         ({"clips": [CLIP | {"bar": 0}]}, "bars count from 1"),
-        ({"automation": [{"name": "A", "channel": "Bass", "macro": 9, "track": 1, "points": [[1, 0], [2, 1]]}]}, "macro from 1"),
-        ({"automation": [{"name": "A", "track": 1, "points": [[1, 0], [2, 1]]}]}, "clip of the base"),
-        ({"automation": [{"name": "kick chain", "track": 1, "points": [[2, 0], [1, 1]]}]}, "in order"),
+        ({"clips": [CLIP | {"bar": 9, "bars": 4}]}, "at bar 9: it must lie within the 2 bars of its pattern"),
+        ({"clips": [CLIP | {"bar": 9, "offset_bars": 2}]}, "must lie within"),
+        ({"clips": [CLIP | {"times": 1.5}]}, "whole number from 1 to 1000, not 1.5"),
+        ({"clips": [CLIP | {"bar": 3e8}]}, "a clip has a value that does not fit"),
+        ({"clips": [CLIP, CLIP | {"length": 1}]}, "clip 2 takes bar, bars, offset_bars, pattern, times, track, not length"),
+        ({"clips": [{"pattern": "Both", "bar": 1}]}, "clip 1 lacks track"),
+        ({"clips": [CLIP | {"bars": 0.001}]}, "must lie within"),
+        ({"clips": [CLIP | {"bar": float("inf")}]}, "at bar inf has a value that does not fit"),
+        ({"patterns": [BEAT | {"color": "red"}], "clips": []}, "the color of pattern 'P' must look like #B33C4D, not 'red'"),
+        ({"patterns": [BEAT | {"notes": {"Bass": [[60, 3.999, 1]]}}], "clips": []}, "does not lie within"),
+        ({"patterns": [BEAT | {"notes": {"Bass": [[60, 0, 1, 0.8, 0.5]]}}], "clips": []}, "a note is"),
+        ({"patterns": [BEAT | {"notes": {"Bass": [[60, 0, 1]] * 20_001}}], "clips": []}, "20001 notes are too many"),
+        ({"patterns": [BEAT | {"swing": 1}], "clips": []}, "pattern 1 takes bars, color, name, notes, not swing"),
+        ({"patterns": [BEAT | {"notes": {"Bass": [[60, 0, 1, 100]]}}], "clips": []}, "velocity"),
+        ({"patterns": [BEAT | {"notes": {"Bass": [{"pitch": 60, "start": 0, "length": 1}]}}], "clips": []}, "a note is"),
+        ({"patterns": [BEAT | {"notes": {"Bass": [["H5", 0, 1]]}}], "clips": []}, "pattern 'P': 'H5' is not a note"),
+        ({"patterns": [BEAT | {"notes": [[60, 0, 1]]}], "clips": []}, "pattern 'P' has a value that does not fit"),
+        ({"automation": [TURN | {"macro": 9}]}, "macro of automation 'A' must be a whole number from 1 to 8"),
+        ({"automation": [TURN, TURN | {"value": 1}]}, "automation 2 takes .* not value"),
+        ({"automation": [TURN | {"channel": ["Bass", "Lead"]}]}, "automation 1 has a value that does not fit"),
+        ({"automation": [TURN | {"points": [[1, 0], [float("inf"), 1]]}]}, "automation 1 has a value that does not fit"),
+        ({"automation": [TURN | {"points": [[1, 0], [float("nan"), 1]]}]}, "automation 1 has a value that does not fit"),
+        ({"automation": [TURN | {"channel": "Drums"}]}, "no new channel is named 'Drums'; there are Bass, Lead"),
+        ({"automation": [CHAIN | {"name": "A"}]}, "clip of the base project: .*kick chain"),
+        ({"automation": [CHAIN, CHAIN | {"track": 2}]}, "appears twice"),
+        ({"automation": [CHAIN | {"points": [[2, 0], [1, 1]]}]}, "in order"),
         ({"master": {"threshold": 0}}, "threshold"),
+        ({"master": {"threshold": 0.5, "drive": 2}}, "master takes output_db, threshold, not drive"),
+        ({"tracks": {0: "None"}}, "number of a Playlist track"),
     ],
 )
 def test_mistakes_are_explained_and_leave_no_file(tmp_path, changes, message):
     with pytest.raises(FLError, match=message):
         flp.write(tmp_path / "song.flp", **song(**changes))
     assert not list(tmp_path.iterdir())
+
+
+def test_the_tool_builds_sounds_and_names_what_is_wrong(tmp_path):
+    def asked(**channel):
+        channels = [{"name": "Solo", "sound": {"osc_a": {"volume": 0.5}}, **channel}]
+        return server.fl_write_project(str(tmp_path / "song.flp"), 120, channels, [], [])
+
+    for channel, message in (
+        ({"sound": None}, "channel 'Solo': give a preset, a sound or both"),
+        ({"sound": [1]}, "channel 'Solo': sound must be an object"),
+        ({"sound": {"osc_z": {}}}, "channel 'Solo': .*osc_z"),
+        ({"sound": {"osc_a": {"wavetable": 5}}}, "channel 'Solo': osc_a has a value of the wrong kind"),
+        ({"sound": {"osc_a": {"route": ["filter1"]}}}, "channel 'Solo': osc_a has a value of the wrong kind"),
+        ({"sound": {"fx": 5}}, "channel 'Solo': fx has a value of the wrong kind"),
+        ({"sound": {"mods": [{"from": ["lfo1"], "to": "filter1.cutoff", "amount": 5}]}}, "mods has a value of the wrong kind"),
+        ({"preset": 5}, "channel 'Solo': 0 presets are named '5'"),
+        ({"name": None}, "the name is empty"),
+        ({"pan": 0}, "channel 1 takes .* not pan"),
+    ):
+        with pytest.raises(ToolError, match=message):
+            asked(**channel)
+    assert not list(tmp_path.iterdir())
+    assert asked()["channels"] == [{"number": 4, "name": "Solo", "fader_db": 0.0}]
+    assert states(named(tmp_path / "song.flp")["Solo"][1])[1][1]["presetName"] == "Solo"
+    output = tmp_path / "next.flp"
+    server.fl_write_project(
+        str(output), 99, [{"name": "Two", "sound": {"osc_a": {"volume": 0.5}}}],
+        [{"name": "P", "bars": 1, "notes": {"Two": [[60, 0, 1]]}}], [{"pattern": "P", "track": 2, "bar": 1}],
+        [{"name": "A", "channel": "Two", "macro": 1, "track": 3, "points": [[1, 0], [2, 1]]}], {2: "Pads"},
+        {"threshold": 0.5}, str(tmp_path / "song.flp"),
+    )
+    assert list(named(output)) == ["", "kick chain", "snare chain", "Solo", "Two", "A"]
+    assert master_effects(output) == [(flp.CLIPPER, struct.pack("<II", 64, 128))]
+    assert flp._text("Pads") in [value for kind, value in File.load(output).events if kind == flp.TRACK_NAME]
+
+
+@pytest.mark.parametrize(
+    ("channel", "message"),
+    [
+        ({"name": "kick chain"}, "of the base project"),
+        ({"name": ""}, "the name is empty"),
+        ({"insert": 2.5}, "insert of channel 'Solo' must be a whole number"),
+        ({"insert": 126}, "from 0 to 125"),
+        ({"volume_db": None}, "channel 'Solo' has a value that does not fit"),
+    ],
+)
+def test_mistakes_in_a_channel(tmp_path, channel, message):
+    channels = [{"name": "Solo", "preset": sound("Solo"), **channel}]
+    with pytest.raises(FLError, match=message):
+        flp.write(tmp_path / "song.flp", **song(channels=channels, patterns=[], clips=[], automation=None))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("tempo", [69.869, 135.405])
+def test_tempos_that_hold_the_mark_of_the_first_event(written, tempo):
+    path, result = written(tempo=tempo)
+    assert b"\xed\x10" in struct.pack("<I", round(tempo * 1000)) + b"\x43"
+    assert flp.instruments(path) == {3: "Bass", 4: "Lead"} and result["notes"] == 4
+
+
+def test_a_long_comment_does_not_make_a_project_old(tmp_path):
+    data = BASE.read_bytes()
+    raw = File.load(BASE).raw
+    path = tmp_path / "talkative.flp"
+    words = flp._text("about this song " * 200)
+    longer = raw + bytes([195, len(words) & 127 | 128, len(words) >> 7]) + words
+    body = longer + data[22 + len(raw) :]
+    path.write_bytes(data[:18] + struct.pack("<I", len(body)) + body)
+    assert File.load(path).events == File.load(BASE).events
 
 
 @pytest.mark.parametrize(
@@ -272,15 +786,24 @@ def test_other_files_are_refused(tmp_path, damage, message):
 
 @pytest.fixture
 def fl(monkeypatch, tmp_path):
-    """FL as far as stems need it: a tone as loud as the one fader that is on, in 16 bits."""
+    """FL as far as stems need it: a tone as loud as whoever plays and the master, in 16 bits."""
     rendered = []
 
     def play(project, timeout):
+        assert timeout == 60 and song_mode(project)
         blocks = Parts.of(File.load(project)).channels
-        on = [b for b in blocks if flp._get(b, flp.PLUGIN) and flp._get(b, flp.CHANNEL_ON) == b"\1"]
-        rendered.append((flp._words(flp._get(on[0], flp.NAME)), sorted(p.name for p in project.parent.iterdir())))
-        assert len(on) == 1
-        level = {"Bass": 4.0, "Lead": 10.0}[rendered[-1][0]] * 10 ** (flp.fader_db(flp._level(on[0])) / 20)
+        switched = {place for _, parameter, place in links(project) if parameter == 7}
+        # Automation that switches a channel on does so whatever the file says.
+        (index,) = {
+            channel for _, channel in notes(project)
+            if flp._get(blocks[channel], flp.CHANNEL_ON) == b"\1" or channel in switched
+        }
+        name = flp._words(flp._get(blocks[index], flp.NAME))
+        rendered.append((name, sorted(p.name for p in project.parent.iterdir())))
+        start = controls(project, flp.START)
+        master = start.get((0x1FC0, 0x7000), controls(project)[0x1FC0, 0x7000])
+        fader = struct.unpack_from("<I", flp._get(blocks[index], flp.LEVELS), 4)[0]
+        level = {"Bass": 4.0, "Lead": 10.0, "Hush": 0.0}[name] * 10 ** ((decibels(fader) + 3.01 + decibels(master)) / 20)
         output = tmp_path / f"fl {len(rendered)}.wav"
         sf.write(output, np.clip(level * np.sin(np.arange(4410) / 10), -1, 1), 44100, subtype="PCM_16")
         return output
@@ -305,8 +828,66 @@ def test_stems_come_at_their_own_level_even_above_full_scale(written, fl, tmp_pa
     assert path.read_bytes() and not list(tmp_path.glob("fl *.wav"))
 
 
+def test_stems_hold_one_channel_even_if_automation_switches_the_others_on(written, changed, fl):
+    path, _ = written()
+    busy = changed(changed(path, with_link(1, 7, 3)), with_controls({(0x1FC0, 0x7000): 12800}, flp.START))
+    levels = [stem["peak_dbfs"] for stem in render.stems(busy, None, 60)]
+    assert levels == [stem["peak_dbfs"] for stem in render.stems(path, None, 60)] == pytest.approx([5.9, 22], abs=0.1)
+
+
+def test_silent_stems_are_named_and_not_written(written, changed, fl, tmp_path):
+    path, _ = written()
+    hushed = changed(path, with_channel(path, "Bass", NAME=flp._text("Hush")))
+    silent, lead = render.stems(hushed, None, 60)
+    assert silent == {"channel": "Hush", "silent": True} and lead["channel"] == "Lead"
+    assert [file.name for file in (tmp_path / "out").rglob("*.wav")] == ["Lead 5.wav"]
+
+
+def test_the_tool_passes_on_what_it_was_asked(written, fl, monkeypatch):
+    monkeypatch.setattr(server._studio.bridge, "exclusive", nullcontext)
+    path, _ = written()
+    assert [stem["channel"] for stem in server.fl_render_stems(str(path), ["Lead"], 1)["stems"]] == ["Lead"]
+
+
+def test_stems_of_quiet_channels_come_out_quiet(written, fl):
+    quiet = [{"name": "Bass", "preset": sound("NR Bass"), "volume_db": -20}]
+    beat = [{"name": "P", "bars": 1, "notes": {"Bass": [[60, 0, 1]]}}]
+    path, _ = written(channels=quiet, patterns=beat, clips=[CLIP | {"pattern": "P"}], automation=None)
+    (stem,) = render.stems(path, None, 60)
+    assert np.abs(sf.read(stem["file"])[0]).max() == pytest.approx(0.4, rel=0.01)
+
+
 def test_stems_of_some_channels(written, fl):
     path, _ = written()
     assert [stem["channel"] for stem in render.stems(path, ["Lead"], 60)] == ["Lead"]
-    with pytest.raises(FLError, match="no instrument is named Drums; there are Bass, Lead"):
+    with pytest.raises(FLError, match="no channel named Drums plays; there are Bass, Lead"):
         render.stems(path, ["Drums"], 60)
+
+
+def test_stems_of_a_project_in_which_nothing_plays(written, fl, tmp_path):
+    path, _ = written(clips=[], automation=None)
+    with pytest.raises(FLError, match="no channel plays"):
+        render.stems(path, None, 60)
+    assert not (tmp_path / "out").exists()
+
+
+def test_stems_finished_before_a_failure_are_named(written, fl, tmp_path, monkeypatch):
+    path, _ = written()
+    play = render.render
+
+    def then_break(project, timeout):
+        if fl:
+            raise FLError("FL Studio did not finish.")
+        return play(project, timeout)
+
+    monkeypatch.setattr(render, "render", then_break)
+    with pytest.raises(FLError, match="^Lead: FL Studio did not finish. Finished before that: Bass: .*/Bass 4.wav$"):
+        render.stems(path, None, 60)
+    assert [file.name for file in (tmp_path / "out").rglob("*.wav")] == ["Bass 4.wav"]
+
+
+def test_a_channel_too_loud_for_any_file_is_refused(written, fl, tmp_path, monkeypatch):
+    path, _ = written()
+    monkeypatch.setattr(render, "HEADROOM", 3.0)
+    with pytest.raises(FLError, match="exceeds full scale by more than 6 dB"):
+        render.stems(path, ["Lead"], 60)

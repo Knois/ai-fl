@@ -12,6 +12,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from . import tables
 from .catalog import ENGINES, MIN_VERSION, ROOT, Catalog, Param, fx_name, noise_meta, normalize, snake
 from .container import Preset, PresetError, dumps, read
@@ -83,6 +85,13 @@ ROUTES: dict[str, dict[str, float | str]] = {
 
 # What one utils effect adds with its level at the top; the knob is the square root of the gain.
 UTILS_MAX = 12.0
+AMPLIFY_MAX = 80.0
+BUS_DIRECT = 1.0
+# What the volume of sources routed direct does to their level in dB, measured.
+DIRECT = (
+    (0.02, -18.96), (0.05, -16.01), (0.1, -12.19), (0.2, -7.31), (0.3, -4.16), (0.4, -1.83), (0.5, 0.0), (0.6, 1.53),
+    (0.8, 3.95), (1.0, 5.83), (1.4, 8.69), (1.7, 10.36), (2.0, 11.75),
+)
 
 # The only tempo divisions whose stored value is known.
 LFO_SYNC = {"1/4": None, "1/8": 10.66}
@@ -181,11 +190,14 @@ class _Builder:
             if slot == 0 and ROUTES[route]["kParamRoutingDest"] == "kRoutingDestFilter":
                 _store(routing, "kParamRoutingDest", None)
         table, recording = settings.pop("wavetable", None), settings.pop("wavetable_from", None)
+        if settings.pop("wavetable_inside", None) and "embeddedWTData" not in node.get(f"WTOsc{slot}", {}):
+            raise PresetError(f"{name}: a wavetable stored inside a preset cannot be named; take that preset as the base")
         if name == "noise" and (sample := settings.pop("sample", None)) is not None:
-            if "noise_type" in settings:
+            if "noisetype" in map(normalize, settings):
                 raise PresetError("noise takes a sample or a noise_type, not both")
             path = self._file(sample, self.catalog.noises, "noise sample")
             engine = node["NoiseOsc3"]
+            engine.pop("sampleFromAudioInput", None)
             engine.update(noise_meta(self.catalog.noises[path]), relativePathToNoiseSample=path)
             # A generated noise would be played instead.
             _store(engine, "kParamNoiseType", None)
@@ -320,26 +332,51 @@ def build(catalog: Catalog, sound: dict[str, Any], base: Preset | None = None) -
     preset = deepcopy(base or catalog.blank)
     if preset.header["version"] < MIN_VERSION:
         raise PresetError("this base preset is too old to edit safely; re-save it in Serum first")
-    sound = dict(sound)
+    sound = _section(sound, "sound")
     effects, routes = sound.pop("fx", None), sound.pop("mods", None)
     builder = _Builder(catalog, preset)
     if base is None:
         sound.setdefault("osc_a", {"enable": False})
-    for name, settings in sound.items():
-        builder.module(name, _section(settings, name))
-    if effects is not None:
-        builder.effects(effects)
-    if routes is not None:
-        builder.modulations(routes)
+    name = ""
+    try:
+        for name, settings in sound.items():
+            builder.module(name, _section(settings, name))
+        if effects is not None:
+            name = "fx"
+            builder.effects(effects)
+        if routes is not None:
+            name = "mods"
+            builder.modulations(routes)
+    except PresetError:
+        raise
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        raise PresetError(f"{name} has a value of the wrong kind: {exc}") from exc
     return preset
 
 
 def amplify(catalog: Catalog, preset: Preset, db: float) -> None:
     """Make a preset louder or quieter at the end of its effect chain.
 
-    At the end, because modulations address effects by their position.
+    At the end, because modulations address effects by their position. Sources, filters and buses
+    routed direct pass the effects by and have a volume of their own.
     """
-    rack = preset.tree["FXRack0"]
+    if not abs(db) <= AMPLIFY_MAX:
+        raise PresetError(f"{db:g} dB cannot be added; the sound itself is far too quiet or too loud")
+    tree = preset.tree
+    routed = {**{f"Oscillator{slot}": slot for slot in OSC_SLOTS.values()}, "VoiceFilter0": 5, "VoiceFilter1": 6}
+    general = _readable(tree["Global0"])
+    direct = any(
+        _route(tree.get(f"RoutingSlot{slot}", {}), slot) == "direct"
+        and _readable(tree[name]).get("enable", float(slot == 0))
+        for name, slot in routed.items()
+    ) or BUS_DIRECT in (general.get("fx_bus1_dest"), general.get("fx_bus2_dest"))
+    if direct and abs(db) > 0.05:
+        volumes, levels = zip(*DIRECT)
+        wanted = float(np.interp(general.get("direct_vol", 0.5), volumes, levels)) + db
+        if not levels[0] <= wanted <= levels[-1]:
+            raise PresetError(f"sources routed direct cannot be changed by {db:.1f} dB; route them to bypass instead")
+        _store(tree["Global0"], "kParamDirectVol", float(np.interp(wanted, levels, volumes)))
+    rack = tree["FXRack0"]
     rack["FX"] = list(rack["FX"] or [])
     while abs(db) > 0.05:
         step = max(-40.0, min(UTILS_MAX, db))

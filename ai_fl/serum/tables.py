@@ -18,12 +18,15 @@ MAX_PARTIALS = 256
 MAX_STARTS = 64
 # Partials below this level are noise of the recording: they fade out faster than measured.
 NOISE = -56.0
+SILENT = 10 ** (-70 / 20)
 FIELDS = {"file", "pitch", "starts", "seconds"}
 
 
 def partials(samples: np.ndarray, rate: int, hz: float, starts: list[float], seconds: float) -> np.ndarray:
     """[moment, partial] amplitudes over the first `seconds` of a note, the mean of all its repeats."""
     count = min(int(min(TOP_HZ, rate * 0.45) / hz), MAX_PARTIALS)
+    if not count:
+        raise PresetError(f"a note of {hz:.0f} Hz is too high for a file of {rate} samples a second")
     numbers = np.arange(1, count + 1)
     # A Hann window of whole periods is blind to all other partials. Two are the shortest that
     # works; three are steadier for the low partials, which matter most.
@@ -38,8 +41,6 @@ def partials(samples: np.ndarray, rate: int, hz: float, starts: list[float], sec
                 # Never before the note, or the previous one would be heard in it.
                 first = max(round((start + offset) * rate) - size // 2, round(start * rate))
                 piece = samples[first : first + size]
-                if len(piece) < size:
-                    raise PresetError(f"the recording ends before the note at {start:g} s does")
                 power[row] += (np.abs(kernel @ piece * 2) ** 2).mean(axis=1)
         result[:, chosen] = np.sqrt(power / len(starts))
     return result
@@ -77,13 +78,18 @@ def from_recording(wanted: Any) -> dict[str, Any]:
 # A search builds the same table hundreds of times.
 @lru_cache(maxsize=8)
 def _measured(path: Path, changed: int, pitch: float, starts: tuple[float, ...], seconds: float) -> dict[str, Any]:
-    hz = 440 * 2 ** ((pitch - 69) / 12)
+    hz, begin = 440 * 2 ** ((pitch - 69) / 12), min(starts)
     try:
-        begin = min(starts)
         samples, info = audio.load(path, begin, max(starts) - begin + seconds + 4 / hz)
     except audio.AudioError as exc:
         raise PresetError(str(exc)) from exc
-    waves = table(partials(samples, info.samplerate, hz, [start - begin for start in starts], seconds))
+    # Windows of up to three periods: the first begins with the note, the last has the end in its middle.
+    if len(samples) / info.samplerate < max(starts) - begin + max(seconds + 1.5 / hz, 3 / hz):
+        raise PresetError(f"{path.name} ends before the note at {max(starts):g} s does")
+    levels = partials(samples, info.samplerate, hz, [start - begin for start in starts], seconds)
+    if levels.max() < SILENT:
+        raise PresetError(f"{path.name} is silent at {', '.join(f'{start:g} s' for start in starts[:8])}")
+    waves = table(levels)
     return {
         "embeddedWTData": [float(value) for value in waves.ravel()],
         "interpolateAfterLoad": 0,

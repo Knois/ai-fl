@@ -14,15 +14,18 @@ import numpy as np
 from . import audio
 from .audio import NOTES, AudioError
 
-# Half octaves, as MIDI numbers, from 36 Hz to 16 kHz.
+# As MIDI numbers, from 36 Hz to 15 kHz: half octaves, wider at both ends.
 EDGES = (26, 36, 42, 48, 54, 60, 66, 72, 78, 84, 90, 96, 102, 110, 120, 131)
 # A band this far below the loudest one is not heard; its weight fades out over the last part.
 AUDIBLE, FADE = 45.0, 35.0
 FLOOR = -120.0
 
 PARTIALS = 8
+# Seconds a note must last to have a tone that can be measured.
+SHORTEST = 0.02
 ONSET_HZ = (60, 120, 250, 500, 1000, 2000, 4000, 8000, 16000)
 ONSET_WINDOWS = ((-0.003, 0.02), (0.02, 0.06), (0.06, 0.12), (0.12, 0.3))
+EVERYTHING = (0.0, math.inf)
 MAX_SECTIONS = 64
 MAX_NOTES = 200
 
@@ -54,6 +57,8 @@ class Track:
     @classmethod
     def load(cls, path: Path, grid: Grid, start: float = 0.0, seconds: float | None = None) -> Track:
         samples, info = audio.load(path.expanduser(), start, seconds)
+        if not np.isfinite(samples).all():
+            raise AudioError(f"{path.name} holds samples that are not numbers; render it again")
         return cls(samples if samples.shape[1] == 2 else np.repeat(samples, 2, axis=1), info.samplerate, grid)
 
     @property
@@ -96,11 +101,11 @@ def spectrum(samples: np.ndarray, rate: int, seconds: float = 0.19) -> tuple[np.
     """Mean power of mid and side per bin, scaled so that summing a tone's bins gives its power."""
     size = 2 ** round(math.log2(seconds * rate))
     signal = mid_side(samples)
-    if len(signal) < size:
-        signal = np.concatenate([signal, np.zeros((size - len(signal), 2))])
-    window = np.hanning(size)[:, None]
-    starts = range(0, len(signal) - size + 1, size // 2)
-    power = sum(np.abs(np.fft.rfft(signal[i : i + size] * window, axis=0)) ** 2 for i in starts)
+    # A shorter passage gets a shorter window: filled up with silence it would read too low.
+    length = min(size, len(signal))
+    window = np.hanning(length)[:, None]
+    starts = range(0, len(signal) - length + 1, max(length // 2, 1))
+    power = sum(np.abs(np.fft.rfft(signal[i : i + length] * window, size, axis=0)) ** 2 for i in starts)
     return np.fft.rfftfreq(size, 1 / rate), power / len(starts) * 2 / (size * (window**2).sum())
 
 
@@ -111,9 +116,29 @@ def band_levels(samples: np.ndarray, rate: int, edges: tuple[float, ...] = EDGES
     return decibels(np.array([power[a:b].sum(axis=0) for a, b in zip(limits, limits[1:])]).T)
 
 
-def audibility(original: np.ndarray, ours: np.ndarray) -> np.ndarray:
-    """Weights 0..1 for levels in dB: how well either is heard next to the loudest part of the original."""
-    return np.clip((np.maximum(original, ours) - original.max() + AUDIBLE) / FADE, 0, 1)
+def _loudest(levels: np.ndarray) -> float:
+    return max(float(levels.max()), FLOOR)
+
+
+def difference(original: np.ndarray, ours: np.ndarray, matched: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """How well levels in dB are heard, as weights 0..1, and ours minus original.
+
+    Everything too quiet to be heard counts as equally quiet. Without that, the side of a mono file
+    or a missing partial is 100 dB off and outweighs all the rest.
+    Too quiet is measured against the loudest level of the same sound, so that one that is just
+    softer differs by the same everywhere. Once ours is `matched` to the level of the original,
+    the original is the measure: otherwise too loud would make up for what ours lacks.
+    """
+    top = _loudest(original)
+    own = top if matched else _loudest(ours)
+    weights = np.clip((np.maximum(original - top, ours - own) + AUDIBLE) / FADE, 0, 1)
+    return weights, np.maximum(ours, own - AUDIBLE) - np.maximum(original, top - AUDIBLE)
+
+
+def error(original: np.ndarray, ours: np.ndarray, most: float = math.inf, matched: bool = True) -> float:
+    """The mean difference by its size and weight, of which no single value counts for more than `most`."""
+    weights, off = difference(original, ours, matched)
+    return float((np.minimum(np.abs(off), most) * weights).sum() / weights.sum())
 
 
 def crest(samples: np.ndarray) -> float:
@@ -132,81 +157,107 @@ def _shown(values: np.ndarray, weights: np.ndarray) -> list[float | None]:
 
 def _semitones(original: np.ndarray, ours: np.ndarray, rates: tuple[int, int]) -> dict[str, Any]:
     """The notes whose level is most wrong."""
-    pitches = range(36, 101)
-    levels = []
+    # Up to 19 kHz, to know what is loud; above 100 a level is no longer a note.
+    pitches, levels = range(16, 136), []
     for samples, rate in zip((original, ours), rates):
         freqs, power = spectrum(samples, rate, 0.75)
         both = power.sum(axis=1)
-        limits = np.searchsorted(freqs, [hz(p - 0.5) for p in (*pitches, 101)])
+        limits = np.searchsorted(freqs, [hz(p - 0.5) for p in (*pitches, 136)])
         levels.append(decibels(np.array([both[a:b].sum() for a, b in zip(limits, limits[1:])])))
-    change = levels[1] - levels[0]
-    heard = [i for i in np.argsort(change) if levels[0][i] > levels[0].max() - 25]
+    off = difference(*levels)[1]
+    heard = [
+        i for i in np.argsort(off)
+        if 36 <= pitches[i] <= 100 and max(own[i] - _loudest(own) for own in levels) > -25
+    ]
 
     def rows(chosen: list[Any]) -> list[dict[str, Any]]:
         return [
-            {"note": note_name(pitches[i]), "original_db": round(float(levels[0][i])), "change": round(float(change[i]))}
+            {"note": note_name(pitches[i]), "original_db": round(float(levels[0][i])), "change": round(float(off[i]))}
             for i in chosen
         ]
 
     return {
-        "too_quiet": rows([i for i in heard[:4] if change[i] <= -3]),
-        "too_loud": rows([i for i in heard[::-1][:4] if change[i] >= 3]),
+        "too_quiet": rows([i for i in heard[:4] if off[i] <= -3]),
+        "too_loud": rows([i for i in heard[::-1][:4] if off[i] >= 3]),
     }
 
 
 def sections(original: Track, ours: Track, bars: list[tuple[float, float]] | None = None) -> dict[str, Any]:
     """Level, dynamics and tone of passages given by their first bar and the bar after the last."""
+    if min(original.bars, ours.bars) <= 1:
+        raise AudioError("the first beat lies behind the end of the file")
     if not bars:
         end = min(original.bars, ours.bars)
-        bars = [(b, min(b + 8, end)) for b in range(1, max(2, math.ceil(end - 0.05)), 8)]
+        step = 8 * math.ceil((end - 1) / 8 / MAX_SECTIONS)
+        bars = [(b, min(b + step, end)) for b in range(1, max(2, math.ceil(end - 0.05)), step)]
     if len(bars) > MAX_SECTIONS:
         raise AudioError(f"at most {MAX_SECTIONS} sections at a time")
-    result, errors = [], []
+    longest = max(original.bars, ours.bars)
+    result, errors, lengths = [], [], []
     for begin, end in bars:
         if not 1 <= begin < end:
             raise AudioError(f"bars {begin:g} to {end:g}: give the first bar and the bar after the last")
+        if begin >= longest:
+            raise AudioError(f"bar {begin:g} lies behind the end of both files, at bar {longest:.1f}")
+        short = [name for name, t in (("original", original), ("ours", ours)) if t.bars < end - 0.05]
+        end = min(end, longest)
         pieces = [track.section(begin, end) for track in (original, ours)]
         row: dict[str, Any] = {"bars": [round(begin, 2), round(end, 2)]}
         result.append(row)
+        if short:
+            row["cut_short"] = short
         if any(level(piece) < audio.SILENCE for piece in pieces):
             row["silent"] = [name for name, piece in zip(("original", "ours"), pieces) if level(piece) < audio.SILENCE]
             continue
         a, b = (band_levels(piece, track.rate) for piece, track in zip(pieces, (original, ours)))
-        weights = audibility(a, b)
-        errors.append(float((np.abs(b - a) * weights).sum() / weights.sum()))
+        weights, off = difference(a, b)
+        errors.append(error(a, b, matched=False))
+        lengths.append(end - begin)
         row |= {
             "error_db": round(errors[-1], 1),
             "level": round(level(pieces[1]) - level(pieces[0]), 1),
             "crest_db": {"original": round(crest(pieces[0]), 1), "ours": round(crest(pieces[1]), 1)},
-            "mid": _shown(b[0] - a[0], weights[0]),
-            "side": _shown(b[1] - a[1], weights[1]),
+            "mid": _shown(off[0], weights[0]),
+            "side": _shown(off[1], weights[1]),
             **_semitones(*pieces, (original.rate, ours.rate)),
         }
     loud = [audio.loudness(track.samples, track.rate) for track in (original, ours)]
     return {
         "loudness_lufs": {n: round(v, 1) if math.isfinite(v) else None for n, v in zip(("original", "ours"), loud)},
-        "mean_error_db": round(float(np.mean(errors)), 2) if errors else None,
+        "mean_error_db": round(float(np.average(errors, weights=lengths)), 2) if errors else None,
         "band_hz": [round(hz(a - 0.5)) for a in EDGES],
         "sections": result,
     }
 
 
-def tone(samples: np.ndarray, rate: int, pitch: int) -> tuple[np.ndarray, float, float]:
-    """Partial levels [mid or side, partial] in dB, and cents and spread of the strongest low partial."""
-    size = 2 ** (math.ceil(math.log2(len(samples))) + 2)
+def tone(
+    samples: np.ndarray, rate: int, pitch: int, between: tuple[float, float] = EVERYTHING
+) -> tuple[np.ndarray, float, float]:
+    """Partial levels [mid or side, partial] in dB, and how many cents the tone is off and spread over.
+
+    The cents are those of the strongest low partial between two frequencies, NaN if none lies there.
+    """
+    base = hz(pitch)
+    if base * 2 ** (70 / 1200) >= rate / 2:
+        raise AudioError(f"{note_name(pitch)} is too high for a file of {rate} samples a second")
+    # Fine enough for the 140 cents around the fundamental to hold several bins.
+    size = 2 ** math.ceil(math.log2(max(4 * len(samples), rate / (0.01 * base))))
     window = np.hanning(len(samples))[:, None]
     power = np.abs(np.fft.rfft(mid_side(samples) * window, size, axis=0)) ** 2
     power *= 2 / (size * (window**2).sum())
-    freqs, base = np.fft.rfftfreq(size, 1 / rate), hz(pitch)
-    levels, around = np.full((2, PARTIALS), FLOOR), []
+    freqs = np.fft.rfftfreq(size, 1 / rate)
+    levels, around = np.full((2, PARTIALS), FLOOR), {}
     for number in range(1, PARTIALS + 1):
-        low, high = np.searchsorted(freqs, [base * number * 2 ** (c / 1200) for c in (-70, 70)])
-        if high <= low or freqs[min(high, len(freqs) - 1)] >= rate / 2:
+        if base * number * 2 ** (70 / 1200) >= rate / 2:
             break
-        around.append((low, high))
+        low, high = np.searchsorted(freqs, [base * number * 2 ** (c / 1200) for c in (-70, 70)])
+        if between[0] <= base * number <= between[1]:
+            around[number - 1] = (low, high)
         levels[:, number - 1] = decibels(power[low:high].sum(axis=0))
+    if not around:
+        return levels, math.nan, math.nan
     # The fundamental of a thin sound may be noise; its strongest partial still tells the tuning.
-    strongest = int(np.argmax(levels.max(axis=0)[: min(4, len(around))]))
+    strongest = max(list(around)[:4], key=lambda i: levels[:, i].max())
     low, high = around[strongest]
     both = power[low:high].sum(axis=1)
     cents = 1200 * np.log2(freqs[low:high] / (base * (strongest + 1)))
@@ -235,8 +286,28 @@ def onsets(track: Track, bars: list[float], windows: tuple[tuple[float, float], 
     )
 
 
-def sound(original: Track, ours: Track, notes: list[dict[str, Any]]) -> dict[str, Any]:
-    """One part on its own terms. Each note has a bar, and a pitch and length in beats if it has a tone."""
+def whole_bands(between: tuple[float, float]) -> np.ndarray:
+    """Which bands of onsets() lie between two frequencies."""
+    return np.array([between[0] <= a and b <= between[1] for a, b in zip(ONSET_HZ, ONSET_HZ[1:])])
+
+
+def _weighted(original: np.ndarray, ours: np.ndarray, inside: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """difference() of some columns, as if nothing else were there."""
+    weights, off = difference(np.where(inside, original, FLOOR), np.where(inside, ours, FLOOR))
+    return weights * inside, off
+
+
+def _cents(value: float) -> int | None:
+    return None if math.isnan(value) else round(value)
+
+
+def sound(
+    original: Track, ours: Track, notes: list[dict[str, Any]], between: tuple[float, float] = EVERYTHING
+) -> dict[str, Any]:
+    """One part on its own terms, between two frequencies.
+
+    Each note has a bar, and a pitch and length in beats if it has a tone.
+    """
     if not 0 < len(notes) <= MAX_NOTES:
         raise AudioError(f"give 1 to {MAX_NOTES} notes")
     tracks, rows, changes = (original, ours), [], []
@@ -245,26 +316,30 @@ def sound(original: Track, ours: Track, notes: list[dict[str, Any]]) -> dict[str
             continue
         # The attack and the release are not the tone.
         length = float(note.get("beats", 1)) * original.grid.bar / original.grid.beats
+        if length < SHORTEST:
+            raise AudioError(f"the note at bar {note['bar']} is too short: give its length in beats")
         pieces = [t.piece(t.grid.time(float(note["bar"])) + 0.15 * length, 0.75 * length) for t in tracks]
         if min(map(level, pieces)) < audio.SILENCE:
             rows.append({"bar": note["bar"], "note": note_name(note["pitch"]), "silent": True})
             continue
         (a, cents_a, spread_a), (b, cents_b, spread_b) = (
-            tone(piece, track.rate, note["pitch"]) for piece, track in zip(pieces, tracks)
+            tone(piece, track.rate, note["pitch"], between) for piece, track in zip(pieces, tracks)
         )
-        weights = audibility(a, b)
-        changes.append(np.where(weights > 0.1, b - a, np.nan))
+        base = hz(note["pitch"])
+        inside = np.array([between[0] <= base * number <= between[1] for number in range(1, PARTIALS + 1)])
+        weights, off = _weighted(a, b, inside)
+        changes.append(np.where(weights > 0.1, off, np.nan))
         rows.append(
             {
                 "bar": note["bar"],
                 "note": note_name(note["pitch"]),
                 "original_mid": [round(float(v)) for v in a[0]],
-                "mid": _shown(b[0] - a[0], weights[0]),
-                "side": _shown(b[1] - a[1], weights[1]),
-                "cents": {"original": round(cents_a), "ours": round(cents_b)},
-                "spread_cents": {"original": round(spread_a), "ours": round(spread_b)},
+                "mid": _shown(off[0], weights[0]),
+                "side": _shown(off[1], weights[1]),
+                "cents": {"original": _cents(cents_a), "ours": _cents(cents_b)},
+                "spread_cents": {"original": _cents(spread_a), "ours": _cents(spread_b)},
                 # A shorter note blurs its pitch over this many cents.
-                "cents_resolution": round(1731 * 2 / (0.75 * length) / hz(note["pitch"])),
+                "cents_resolution": round(1731 * 2 / (0.75 * length) / base),
             }
         )
     result: dict[str, Any] = {}
@@ -279,7 +354,10 @@ def sound(original: Track, ours: Track, notes: list[dict[str, Any]]) -> dict[str
     if rows:
         result["notes"] = rows
     a, b = (onsets(track, [float(note["bar"]) for note in notes]) for track in tracks)
-    weights = audibility(a, b)
+    if silent := [name for name, levels in (("original", a), ("ours", b)) if levels.max() < audio.SILENCE]:
+        result["after_onset"] = {"silent": silent}
+        return result
+    weights, off = _weighted(a, b, whole_bands(between))
     result["after_onset"] = {
         "band_hz": list(ONSET_HZ),
         "windows": [
@@ -287,8 +365,8 @@ def sound(original: Track, ours: Track, notes: list[dict[str, Any]]) -> dict[str
                 "ms": [round(1000 * begin), round(1000 * end)],
                 "original_mid": [round(float(v)) for v in a[i, 0]],
                 "original_side": [round(float(v)) for v in a[i, 1]],
-                "mid": _shown(b[i, 0] - a[i, 0], weights[i, 0]),
-                "side": _shown(b[i, 1] - a[i, 1], weights[i, 1]),
+                "mid": _shown(off[i, 0], weights[i, 0]),
+                "side": _shown(off[i, 1], weights[i, 1]),
             }
             for i, (begin, end) in enumerate(ONSET_WINDOWS)
         ],
@@ -346,7 +424,7 @@ def picture(original: Track, ours: Track, begin: float, end: float, low: int = 3
     rows = (high - low) * ROWS_PER_SEMITONE
     canvas = np.zeros((2 * (rows + MARGIN), WIDTH + MARGIN), np.uint8)
     panels = [_pitch_rows(track.section(begin, end), track.rate, low, high) for track in (original, ours)]
-    top_level = panels[0].max()
+    top_level = max(audio.SILENCE, *(panel.max() for panel in panels))
     for number, panel in enumerate(panels):
         top = number * (rows + MARGIN)
         shade = np.clip((panel - top_level + RANGE_DB) / RANGE_DB, 0, 1)

@@ -6,7 +6,7 @@ import sys
 import threading
 from collections.abc import Callable
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -30,7 +30,7 @@ INSTRUCTIONS = """serum_* tools create Serum 2 presets as files. The user loads 
 browser (User > AI). Read one or two factory presets of the same kind first: they show realistic values.
 fl_* tools read and change the project open in FL Studio. Start with fl_status. They cannot load presets
 or samples, place Playlist clips or save the project: ask the user to do that, or make a new project file
-with fl_write_project, which holds all of that.
+with fl_write_project, which takes Serum sounds, notes, clips and automation, but no samples.
 To rebuild a recording: audio_compare and audio_compare_sound tell how ours differs, serum_fit turns knobs
 until Serum sounds like an example, fl_render_stems and audio_balance find the levels and the master.
 serum_render plays and compares sound variants without FL; fl_render_project turns a saved project into a
@@ -495,7 +495,8 @@ detuned sounds that beat. partials are the strongest peaks. over_time follows le
     annotations=WRITES_FILE,
     description="Render a saved .flp to a new WAV and measure it.\n\nRuns a second, separate FL Studio for a few "
     "seconds or longer; the open one is not touched. Only what is saved in the file is rendered: ask the user to "
-    "save first. FL renders the Playlist, so a project with an empty Playlist gives silence. "
+    "save first. FL renders the Playlist, so a project with an empty Playlist gives silence; saved in pattern mode, "
+    "it gives one pattern. "
     "Two renders of one project may differ slightly.\n" + MEASURES,
 )
 def fl_render_project(
@@ -516,14 +517,16 @@ def fl_render_project(
 @mcp.tool(annotations=WRITES_FILE)
 def fl_render_stems(
     project: Annotated[str, Field(description="Full path of the .flp file")],
-    channels: Annotated[list[str] | None, Field(description="Names of instruments; all of them if omitted")] = None,
+    channels: Annotated[list[str] | None, Field(description="Names of channels; all that play if omitted")] = None,
     max_minutes: Annotated[float, Field(gt=0, le=60, description="For each channel")] = 10,
 ) -> dict[str, Any]:
-    """Render every instrument of a saved .flp alone into a WAV of its own, e.g. for audio_balance.
+    """Render every channel that plays in a saved .flp alone into a WAV of its own, e.g. for audio_balance.
 
-    Each takes a run of a second FL Studio, so a full song needs minutes. The files hold the level at which a
-    channel enters the master, past the master's effects, and may exceed full scale. Automation and the effects
-    on other mixer tracks stay. The project file is not changed.
+    Each takes a run of a second FL Studio, so a full song needs minutes. Samplers and audio clips count as
+    channels too. The files hold the level at which a channel enters the master, before the master's own fader,
+    equalizer and effects, and may exceed full scale. Automation and the effects on other mixer tracks stay, but an
+    effect that listens to another channel, such as a sidechain, hears nothing. A channel that is silent, as it is
+    muted somewhere, gets no file. The project file is not changed.
     """
 
     def run() -> dict[str, Any]:
@@ -542,42 +545,49 @@ def fl_write_project(
         Field(
             min_length=1, max_length=100,
             description="Serum 2 channels, each: name, preset (a preset name) and/or sound (as in serum_create_preset), "
-            "insert (mixer track, 0 = master), volume_db (0 = as Serum puts it out; what the fader cannot add is "
-            "added inside Serum), color like #B33C4D",
+            "insert (mixer track; 0, the master, if omitted), volume_db (0 = as Serum puts it out; what the fader "
+            "cannot add is added inside Serum), color like #B33C4D. Inserts of the built-in base: 2-4 BASS, 6-10 LEAD, "
+            "11 KICK, 12 kick effects, 13-16 SNARE, 17-20 HATS",
         ),
     ],
     patterns: Annotated[
         list[dict[str, Any]],
         Field(
-            description='Each: name, bars, notes by channel as [pitch, start, length, velocity] with times in beats from '
-            'the start of the pattern, e.g. {"name": "Verse", "bars": 2, "notes": {"Bass": [["C3", 0, 0.5, 0.8]]}}, color'
+            description='Each: name, bars, notes by channel as [pitch, start, length, velocity] with the pitch as a number '
+            'or a name (C5 = 60), times in beats from the start of the pattern and velocity 0..1 (0.8), e.g. '
+            '{"name": "Verse", "bars": 2, "notes": {"Bass": [["C3", 0, 0.5, 0.8]]}}; color'
         ),
     ],
     clips: Annotated[
         list[dict[str, Any]],
         Field(
             description="Playlist clips, each: pattern (its name), track, bar (from 1), times (repeats in a row), "
-            "bars (length, if not the whole pattern), offset_bars (where in the pattern it begins)"
+            "bars (length, if not the whole pattern), offset_bars (where in the pattern it begins). A clip ends with its "
+            "pattern at the latest"
         ),
     ],
     automation: Annotated[
         list[dict[str, Any]] | None,
         Field(
-            description='Automation clips, each: name, track, points as [bar, value 0..1], times, and the channel and '
-            'macro (1-8) to turn. Without a channel, name an automation clip of the base project: "kick chain" and '
-            '"snare chain" duck the BASS and LEAD inserts in the built-in one'
+            description='Automation clips, each: name, track, points as [bar, value 0..1], times, color, and the channel '
+            'and macro (1-8) to turn. Without a channel, name an automation clip of the base project, once each: "kick '
+            'chain" and "snare chain" duck inserts 2-4 and 6-10 of the built-in one. Those rest at 0.8 and duck below '
+            'it, e.g. [[1, 0.8], [1.01, 0.5], [1.25, 0.8]] with times'
         ),
     ] = None,
     tracks: Annotated[dict[int, str] | None, Field(description="Names of Playlist tracks by number")] = None,
     master: Annotated[
         dict[str, float] | None,
-        Field(description="Fruity Soft Clipper on the master: threshold (0.05-1) and output_db, as audio_balance gives them"),
+        Field(
+            description="Fruity Soft Clipper on the master: threshold (0.05-1) and output_db, as audio_balance gives them. "
+            "Takes the place of one the base has there"
+        ),
     ] = None,
     base: Annotated[
         str | None,
         Field(
-            description="Project whose mixer, effects and other channels the new one gets; it needs a Serum 2, which is "
-            "replaced, and a linked automation clip. The user's own template if omitted"
+            description="A 4/4 project to start from: the new one gets all it has, such as mixer, effects and channels, "
+            "but not its patterns and clips. A cleaned copy of the user's template if omitted"
         ),
     ] = None,
 ) -> dict[str, Any]:
@@ -590,32 +600,31 @@ def fl_write_project(
     def run() -> dict[str, Any]:
         allowed = {"name", "preset", "sound", "insert", "volume_db", "color"}
         made = []
-        for channel in channels:
+        for number, channel in enumerate(channels, 1):
             if unknown := set(channel) - allowed:
-                raise FLError(f"a channel takes {', '.join(sorted(allowed))}, not {', '.join(sorted(unknown))}")
-            made.append(channel | {"name": str(channel["name"]), "preset": _made(channel)})
+                raise FLError(f"channel {number} takes {', '.join(sorted(allowed))}, not {', '.join(sorted(unknown))}")
+            name = str(channel.get("name") or "")
+            try:
+                made.append(channel | {"name": name, "preset": _made(channel)})
+            except PresetError as exc:
+                raise FLError(f"channel {name or number!r}: {exc}") from exc
         return flp.write(
             Path(output), tempo, made, patterns, clips, automation, tracks, master, Path(base) if base else None
         )
 
-    try:
-        return _fl(run)
-    except PresetError as exc:
-        raise ToolError(str(exc)) from exc
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ToolError(f"a channel, pattern, clip or automation lacks something or has a wrong value: {exc!r}") from exc
+    return _fl(run)
 
 
 def _made(wanted: dict[str, Any]) -> Preset:
     """The preset a channel asks for, named after the channel if it is a new sound."""
     base, sound = wanted.get("preset"), wanted.get("sound")
     if not (base or sound):
-        raise PresetError(f"channel {wanted['name']!r} needs a preset, a sound or both")
-    preset = _find(base)[1] if base else None
+        raise PresetError("give a preset, a sound or both")
+    preset = _find(str(base))[1] if base else None
     if sound:
         tags = preset.header["tags"] if preset else ["Wavetable", "Poly"]
         preset = build.build(catalog.load(), sound, preset)
-        build.rename(preset, str(wanted["name"]), "", tags)
+        build.rename(preset, str(wanted.get("name") or "Sound"), "", tags)
     return preset
 
 
@@ -709,9 +718,10 @@ def audio_compare(
     """Show how our version of a recording differs from it, section by section.
 
     All changes are ours minus original in dB. mid is what both speakers share, side what makes it wide; their
-    values belong to the bands between band_hz, null where neither is heard. error_db is their mean, weighted
-    by audibility. crest_db is how far peaks rise over the mean: a lower one in the original means that a limiter
-    or clipper is at work there. The picture has the original above and ours below.
+    values belong to the bands between band_hz, null where neither is heard. error_db is the mean size of these,
+    weighted by audibility. too_loud and too_quiet are the notes whose level is most wrong. crest_db is how far peaks
+    rise over the mean: a lower one in the original means that a limiter or clipper is at work there. cut_short names
+    the file that ends within the section. The picture has the original above and ours below.
     Good numbers here do not mean that the sounds are the same: check each with audio_compare_sound.
     """
 
@@ -745,18 +755,21 @@ def audio_compare_sound(
 
     Changes are ours minus original in dB, null where neither is heard. partials_change is the median over
     the notes for partials 1 to 8; differences between the notes show a sound that moves over the song. cents is
-    the strongest tone near the note, spread_cents how far detuned voices lie apart. after_onset has the bands
+    how far the strongest tone is off the note, spread_cents how widely detuned voices scatter around it (their
+    standard deviation), which says nothing unless it exceeds cents_resolution. after_onset has the bands
     between band_hz for four windows after the beginning: a missing click, a short tail or mono noise show there.
     """
 
-    def run() -> dict[str, Any]:
-        wanted = [note | ({"pitch": pitch(note["pitch"])} if note.get("pitch") is not None else {}) for note in notes]
-        return compare.sound(*_tracks(original, ours, tempo, (first_beat, ours_first_beat)), wanted)
-
-    try:
-        return _heard(run)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ToolError(f"a note needs a bar, and takes beats and a pitch: {exc!r}") from exc
+    wanted = []
+    for note in notes:
+        try:
+            if set(note) - {"bar", "beats", "pitch"}:
+                raise ValueError("unknown field")
+            made = {"bar": float(note["bar"]), "beats": float(note.get("beats", 1))}
+            wanted.append(made | ({"pitch": pitch(note["pitch"])} if note.get("pitch") is not None else {}))
+        except (KeyError, TypeError, ValueError, FLError) as exc:
+            raise ToolError(f"a note needs a bar, and takes beats and a pitch, not {note!r}: {exc}") from exc
+    return _heard(lambda: compare.sound(*_tracks(original, ours, tempo, (first_beat, ours_first_beat)), wanted))
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -770,11 +783,12 @@ def audio_balance(
 
     Add change_db to the volume_db of every channel and give master to fl_write_project as it is. Parts that
     stand out probably have the wrong sound: a search can only turn them up or down. For parts that are hardly
-    heard the recording says little: they only move with the others, so judge those by ear.
+    heard the recording says little: they only move with the others, so judge those by ear. In bars_without_parts
+    the original plays something that none of the parts has; they are left out of the search.
     """
 
     def run() -> dict[str, Any]:
-        tracks = {name: compare.Track.load(Path(file), compare.Grid(tempo)) for name, file in parts.items()}
+        tracks = {name: partial(compare.Track.load, Path(file), compare.Grid(tempo)) for name, file in parts.items()}
         return mix.balance(compare.Track.load(Path(original), compare.Grid(tempo, first_beat)), tracks)
 
     return _heard(run)
@@ -817,7 +831,7 @@ def serum_render(
     tail: Annotated[float, Field(ge=0, le=20, description="Seconds recorded after the last note")] = 1.0,
 ) -> dict[str, Any]:
     try:
-        played = [serum.Note(**note | {"pitch": pitch(note["pitch"])}) for note in notes or [{"pitch": 60}]]
+        played = _serum_notes(notes or [{"pitch": 60}])
         sounds = []
         for number, variant in enumerate(variants, 1):
             base, sound = variant.get("base"), variant.get("sound")
@@ -829,8 +843,6 @@ def serum_render(
             sounds.append((str(variant.get("label") or (Path(base).stem if base else f"sound {number}")), preset))
         with _serum_lock:
             files = serum.render_all(sounds, played, tail, OUTPUT)
-    except (KeyError, TypeError) as exc:
-        raise ToolError(f"a note needs a pitch and takes start, length and velocity: {exc}") from exc
     except (PresetError, FLError) as exc:
         raise ToolError(str(exc)) from exc
     return _compared([_measure(file) for file in files])
@@ -843,7 +855,8 @@ def serum_fit(
         dict[str, tuple[float, float]],
         Field(
             description='Up to 8 parameters with the range to search, e.g. {"filter1.cutoff": [0.3, 0.8], '
-            '"osc_a.detune": [0, 0.2], "fx1.wet": [0, 50], "mod2.amount": [0, 60]}; fx and mods count from 1'
+            '"osc_a.detune": [0, 0.2], "fx1.wet": [0, 50], "mod2.amount": [0, 60]}; fx and mods count from 1, and an '
+            "LFO's speed is lfo1.rate_hz"
         ),
     ],
     example: Annotated[str, Field(description="Full path of a recording in which the sound is heard")],
@@ -871,16 +884,24 @@ def serum_fit(
     serum_create_preset or fl_write_project.
     """
     try:
-        played = [serum.Note(**note | {"pitch": pitch(note["pitch"])}) for note in notes]
+        played = _serum_notes(notes)
         with _serum_lock:
             return fit.fit(
                 sound, {name: list(limits) for name, limits in vary.items()}, Path(example).expanduser(), start, played,
                 tonal, tries, catalog.ROOT / "Presets" / _find(base)[0] if base else None, hz,
             )
-    except (KeyError, TypeError) as exc:
-        raise ToolError(f"a note needs a pitch and takes start, length and velocity: {exc}") from exc
     except (PresetError, FLError) as exc:
         raise ToolError(str(exc)) from exc
+
+
+def _serum_notes(notes: list[dict[str, Any]]) -> list[serum.Note]:
+    try:
+        return [
+            serum.Note(pitch(note["pitch"]), **{key: float(value) for key, value in note.items() if key != "pitch"})
+            for note in notes
+        ]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise FLError(f"a note needs a pitch and takes start, length and velocity: {exc}") from exc
 
 
 def main() -> None:

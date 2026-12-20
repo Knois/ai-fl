@@ -51,7 +51,7 @@ really behaves before relying on it: each surprise in `docs/fl-studio.md` was fi
 
 ## Commands
 
-- `.venv/bin/python -m pytest -q` — all tests, about 35 s, no FL or Serum needed. `test_serum*.py` and `test_flp.py`
+- `.venv/bin/python -m pytest -q` — all tests, about 75 s, no FL or Serum needed. `test_serum*.py` and `test_flp.py`
   need Serum's factory presets on disk. There is no linter or type checker.
 - `.venv/bin/ai-fl` — the server (stdio). `.venv/bin/ai-fl install` — copy the controller script into FL.
 - `claude mcp get ai-fl` — its registration: local scope, this project only.

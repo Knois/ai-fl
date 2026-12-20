@@ -34,9 +34,12 @@ version, as Serum migrates old ones by it.
 
 ## Rendering without FL
 
-- Serum runs in a child process per sound, so a crash is an error message and no state leaks into the next sound.
-  Loading takes most of the roughly 8 seconds; one at a time (`_serum_lock`).
+- Serum runs in a child process, so a crash is an error message. Loading takes most of the roughly 8 seconds; one at a
+  time (`_serum_lock`). `serum_render` starts one per sound, `serum_fit` keeps one for its whole search: a sound played
+  again after another one came out bit for bit the same.
 - The result is exactly repeatable: a difference between variants comes from the edit.
+- A release that arrives on the sample of the next note of the same pitch, or after it, ends that one. `play()` releases
+  two samples earlier, as pedalboard cuts times off to whole samples.
 - Not heard: the project's tempo (so not the speed of synced LFOs), channel, mixer and effects. Whether it matches FL
   in every detail has not been checked.
 
@@ -58,12 +61,15 @@ Measured while recreating a track (`recreating-a-track.md`):
 - Unison voices sit hard left and right by default. `unison_stereo` 0 puts them in the middle, below 0 mirrors them.
 - Noise is mono: the default is the sample `Organics/AC hum1.wav`, and the generated kinds (`noise_type`), which silence
   a sample, are mono too. `hyperd` left the first 60 ms of a snare nearly so. Wide from the start: a stereo `sample`.
-  `Organics/CymMicBleed.wav` has equal mid and side and a fairly even 0.7-5.6 kHz, but is quiet.
+  `Organics/CymMicBleed.wav` has equal mid and side and a fairly even 0.7-5.6 kHz, but is quiet. Samples are WAV, FLAC
+  or AIFF, and some factory presets use one from outside the noise folder (`../`).
 - The sub oscillator restarts its phase on every note. In fast repeated notes its tone then locks to multiples of the
   note rate, 20 to 50 cents flat at 107 BPM eighths. `contiguous_phase: true` on `sub` cures it.
 - Velocity does not change the level until a mod routes it to the oscillators' `volume`.
 - `volume` is linear, but a mod that raises it from 0 acts squared: amount 60 is 9 dB below 100, not 4.
 - Gain: `utils` `level_out` 0.5 = 0 dB, 0.6 = +3.2, 0.8 = +8.2, 1.0 = +12, and several `utils` add up; `master_volume`
   1.0 = +11.9. Such a stage goes to the end, as mods address effects by position (`fx2.gain1`): `build.amplify()`.
+- What is routed `direct` passes the effects by, so no `utils` changes it: a source, a filter, or an effect bus whose
+  `fx_bus1_dest` is 1. `direct_vol` in `global` does: 0.5 = 0 dB, 1.0 = +5.8, 2.0 = +11.8 at most.
 - `S2 Tables/Default Shapes.wav` at `table_pos` 1.6 and 15 is a saw, 30 and 45 a sine, 60 and 80 a triangle, 100 and 140
   a square.

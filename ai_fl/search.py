@@ -8,6 +8,9 @@ from collections.abc import Callable
 
 import numpy as np
 
+# The share of the tries that is kept for the last steps to the minimum.
+POLISH = 0.2
+
 
 def minimize(
     loss: Callable[[np.ndarray], float], start: np.ndarray, tries: int, seconds: float = math.inf,
@@ -53,7 +56,7 @@ def minimize(
 
     centre, shape, step = best[1].copy(), np.eye(size), spread
     path, step_path, generation = np.zeros(size), np.zeros(size), 0
-    while done + count <= tries and time.monotonic() < deadline:
+    while done + count <= tries * (1 - POLISH) and time.monotonic() < deadline:
         generation += 1
         values, axes = np.linalg.eigh(shape)
         scale = np.sqrt(np.maximum(values, 1e-14))
@@ -77,4 +80,18 @@ def minimize(
             + rank_many * (chosen.T * weights) @ chosen
         )
         step = min(step * math.exp(learn_step / damping * (length / expected - 1)), 0.5)
+
+    # It can come to rest beside a sharp minimum. Walking from there along the directions it has
+    # learned, with ever smaller steps, goes the rest of the way.
+    directions, stride = np.linalg.eigh(shape)[1].T, 0.05
+    while done < tries and stride > 1e-4:
+        before = best[0]
+        for direction in directions:
+            for way in (stride, -stride):
+                if done >= tries or time.monotonic() > deadline:
+                    return *best, done
+                if attempt(np.clip(best[1] + way * direction, 0, 1)) < before:
+                    break
+        if best[0] >= before:
+            stride /= 2
     return *best, done

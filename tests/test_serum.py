@@ -159,6 +159,8 @@ def test_noise_sample_replaces_a_generated_noise(known):
     [
         ({"noise": {"sample": "nothing like this"}}, "unknown noise sample"),
         ({"noise": {"sample": "CymMicBleed", "noise_type": "Pink"}}, "not both"),
+        ({"noise": {"sample": "CymMicBleed", "noiseType": "Pink"}}, "not both"),
+        ({"osc_a": {"wavetable_inside": "mine, 64 frames"}}, "take that preset as the base"),
         ({"osc_a": {"wavetable_from": {"file": "x.wav"}}}, "wavetable_from takes"),
         ({"sub": {"wavetable_from": {}}}, "has no wavetable"),
         (
@@ -214,3 +216,81 @@ def test_gain_goes_to_the_end_of_the_chain(known):
     assert sum(40 * np.log10(unit["level_out"] / 0.5) for unit in after["fx"][3:]) == pytest.approx(20, abs=0.1)
     build.amplify(known, preset, 0)
     assert build.describe(preset) == after
+    for db in (float("inf"), float("nan"), 500):
+        with pytest.raises(PresetError, match="dB"):
+            build.amplify(known, preset, db)
+
+
+def test_gain_reaches_sources_that_pass_the_effects_by(known):
+    def direct(db, **more):
+        preset = build.build(known, {"osc_a": {"volume": 0.4, "route": "direct"}, **more})
+        build.amplify(known, preset, db)
+        return preset.tree["Global0"]["plainParams"]
+
+    # Measured in Serum.
+    assert direct(5.83)["kParamDirectVol"] == pytest.approx(1.0, abs=0.001)
+    assert direct(-12.19)["kParamDirectVol"] == pytest.approx(0.1, abs=0.001)
+    raised = {"global": {"direct_vol": 1.0}}
+    assert direct(5.92, **raised)["kParamDirectVol"] == pytest.approx(2.0, abs=0.001)
+    for db, more in ((20, {}), (-30, {}), (8, raised)):
+        with pytest.raises(PresetError, match="direct"):
+            direct(db, **more)
+    ordinary = build.build(known, {"osc_a": {"volume": 0.4}, "sub": {"route": "direct"}})
+    ordinary.tree["Oscillator4"]["plainParams"] = {"kParamEnable": 0.0}
+    build.amplify(known, ordinary, 20)
+    assert ordinary.tree["Global0"]["plainParams"] == "default"
+
+
+@pytest.mark.parametrize("name", ["KY - Harpsichord", "BA - Neon Drive"])
+def test_gain_reaches_buses_and_filters_that_pass_the_effects_by(known, name):
+    """Measured in Serum: without it, +6 dB made the first of them 1.4 dB louder."""
+    preset = container.read(next(path for path in FILES if path.stem == name))
+    chain = len(preset.tree["FXRack0"]["FX"] or [])
+    build.amplify(known, preset, 5.83)
+    assert preset.tree["Global0"]["plainParams"]["kParamDirectVol"] == pytest.approx(1.0, abs=0.001)
+    assert [build.fx_name(unit) for unit in preset.tree["FXRack0"]["FX"][chain:]] == ["FXUtils"]
+
+
+def test_every_noise_sample_of_the_library_can_be_used(known):
+    """Factory presets store the length, rate and channels of the sample they use."""
+    used = 0
+    for path in FILES:
+        engine = container.read(path).tree.get("Oscillator3", {}).get("NoiseOsc3", {})
+        if "numFrames" in engine and (name := engine.get("relativePathToNoiseSample")):
+            meta = catalog.noise_meta(known.noises[name.lstrip("/")])
+            assert meta == {key: engine[key] for key in meta}, name
+            used += 1
+    assert used > 100 and {".wav", ".flac", ".aif"} <= {path.suffix for path in known.noises.values()}
+
+
+def test_samples_no_preset_uses_are_offered_too(known):
+    on_disk = {p for p in (catalog.ROOT / catalog.NOISES).rglob("*") if p.suffix.lower() in (".wav", ".flac", ".aif")}
+    assert len(on_disk) > 100 and on_disk <= set(known.noises.values())
+
+
+def test_a_sample_takes_the_place_of_the_audio_input(known):
+    """Of the factory presets only a vocoder listens to the host instead."""
+    vocoder = container.read(next(path for path in FILES if path.stem == "SerumFX - Vocoder"))
+    assert vocoder.tree["Oscillator3"]["NoiseOsc3"]["sampleFromAudioInput"]
+    preset = build.build(known, {"noise": {"sample": "Organics/AC hum1.wav"}}, vocoder)
+    assert "sampleFromAudioInput" not in preset.tree["Oscillator3"]["NoiseOsc3"]
+
+
+def test_silence_and_notes_too_high_make_no_wavetable(known, recording, tmp_path):
+    sf.write(tmp_path / "silence.wav", np.zeros(44100), 44100)
+    with pytest.raises(PresetError, match="silent"):
+        build.build(known, {"osc_a": {"wavetable_from": {**recording, "file": str(tmp_path / "silence.wav"), "starts": [0.1]}}})
+    sf.write(tmp_path / "low.wav", np.ones(22050) / 2, 22050)
+    with pytest.raises(PresetError, match="too high"):
+        build.build(known, {"osc_a": {"wavetable_from": {"file": str(tmp_path / "low.wav"), "pitch": 126, "starts": [0], "seconds": 0.1}}})
+    with pytest.raises(PresetError, match="0.95 s"):
+        build.build(known, {"osc_a": {"wavetable_from": {**recording, "starts": [0.1, 0.95]}}})
+
+
+def test_a_wavetable_may_use_a_note_up_to_its_end(known, tmp_path):
+    t = np.arange(44100) / 44100
+    sf.write(tmp_path / "f1.wav", np.sin(2 * np.pi * 43.65 * t) / 2, 44100)
+    wanted = {"file": str(tmp_path / "f1.wav"), "pitch": 29, "starts": [0]}
+    build.build(known, {"osc_a": {"wavetable_from": {**wanted, "seconds": 0.95}}})
+    with pytest.raises(PresetError, match="ends before"):
+        build.build(known, {"osc_a": {"wavetable_from": {**wanted, "seconds": 0.98}}})

@@ -6,6 +6,7 @@ Serum runs in a child process: a state it dislikes crashes the process that host
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -117,11 +118,15 @@ def render(preset: Preset, notes: list[Note], seconds: float, output: Path) -> N
         run_child("ai_fl.serum.render", job, TIMEOUT)
 
 
-def render_all(sounds: list[tuple[str, Preset]], notes: list[Note], tail: float, folder: Path) -> list[Path]:
-    """Record every labelled preset playing the same notes into new files."""
+def check(notes: list[Note]) -> None:
     for note in notes:
         if note.start < 0 or note.length <= 0 or not 0 < note.velocity <= 1:
             raise PresetError("a note needs start >= 0, length > 0 and velocity in 0..1")
+
+
+def render_all(sounds: list[tuple[str, Preset]], notes: list[Note], tail: float, folder: Path) -> list[Path]:
+    """Record every labelled preset playing the same notes into new files."""
+    check(notes)
     seconds = max(note.start + note.length for note in notes) + tail
     if seconds > MAX_SECONDS:
         raise PresetError(f"at most {MAX_SECONDS} seconds can be recorded")
@@ -143,13 +148,17 @@ def open_plugin() -> Any:
 def play(plugin: Any, state: bytes, notes: list[dict[str, Any]], seconds: float) -> np.ndarray:
     """(frames, 2) samples of these notes. Nothing of an earlier sound is left in them."""
     plugin.raw_state = state
-    messages = []
-    for note in notes:
-        velocity = max(1, round(note["velocity"] * 127))
-        messages.append((bytes([0x90, note["pitch"], velocity]), note["start"]))
-        messages.append((bytes([0x80, note["pitch"], 0]), note["start"] + note["length"]))
-    # At the same moment releases go first, or a repeated note would cut itself off.
-    messages.sort(key=lambda message: (message[1], message[0][0]))
+    messages, following = [], {}
+    for note in sorted(notes, key=lambda note: note["start"], reverse=True):
+        pitch, start = note["pitch"], note["start"]
+        if following.get(pitch) == start:
+            continue
+        # A release that comes with the next note of that pitch, or after it, would end that one.
+        end = min(start + note["length"], following.get(pitch, math.inf) - 2 / RATE)
+        following[pitch] = start
+        messages.append((bytes([0x90, pitch, max(1, round(note["velocity"] * 127))]), start))
+        messages.append((bytes([0x80, pitch, 0]), max(end, start)))
+    messages.sort(key=lambda message: message[1])
     return plugin(messages, duration=seconds, sample_rate=RATE, num_channels=2, buffer_size=512).T
 
 

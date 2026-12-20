@@ -32,7 +32,9 @@ on that sound.
 
 ## Checks for one sound
 
-Each of these found an error that the band comparison had missed.
+Each of these found an error that the band comparison had missed. `audio_compare_sound` and `audio_compare` measure all
+but the second, of which `spread_cents` is only the width: for left and right apart, write a few lines with
+`compare.tone()` on one channel at a time.
 
 | Measure, original against ours | Finds |
 | --- | --- |
