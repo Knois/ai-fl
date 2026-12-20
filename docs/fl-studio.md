@@ -26,8 +26,11 @@ start at 1 in both. Pattern length is in **steps**, although the API docs say be
 
 ## What the API cannot do
 
-- Load a preset into a VST, load a sample, place or read Playlist clips, save, tell the project's path, delete a
+- Load a preset into a VST, load a sample, place or read Playlist clips, tell the project's path, delete a
   channel or plugin (other than by undo), read automation, add automation other than by recording it.
+- Save under a new name. `transport.globalTransport(midi.FPT_Save, 1)` does save a project that came from a file, over
+  that file and without a question. `learn.py` uses it; no tool does, as it would replace the user's work.
+- Choose an effect's sidechain input: it is no parameter (`docs/fl-effects.md`).
 - Switch presets of most VSTs. Serum 2 shows FL 128 names `Prog 1`... that change nothing when selected; `presets()`
   refuses such lists. FL's own plugins work.
 - Read notes: only piano roll scripts can, and FL has no call to start one (`notes.py`). While notes are selected,
@@ -35,7 +38,11 @@ start at 1 in both. Pattern length is in **steps**, although the API docs say be
 
 Automatable controls are numbers: `midi.REC_Chan_Vol + getRecEventId(channel)` and pan one above;
 `CHANNEL_PLUGIN + getRecEventId + parameter` for an instrument; `MIXER_PLUGIN + getTrackPluginId(track, slot) +
-parameter` for an effect; `REC_Mixer_Vol + getTrackPluginId(track, 0)` for a mixer track.
+parameter` for an effect; `REC_Mixer_Vol + getTrackPluginId(track, 0)` for a mixer track; `REC_Plug_Mute +
+getTrackPluginId(track, slot)` for a slot's switch, 1 being on. Only that event switches a slot on:
+`mixer.setPluginMuteState` switches it off whatever it is given, though `getPluginMuteState` tells the truth.
+
+`mixer.getRouteToLevel` raises an error for a route that is off, and `setRouteTo` silently ignores one that would loop.
 
 ## Undo
 
@@ -60,7 +67,10 @@ Stepping back a preset change also restores knobs that were turned before it.
 - Menu items can be read by name while FL is in the background, but the list of windows is empty until FL is in front.
 - When FL gets the focus, its front plugin window does too, and FL selects that plugin's mixer track. An effect goes to
   the selected track. So: bring FL to the front, select the track, press, look where it landed, retry.
-- The Add menu holds the favorites of FL's plugin database, not every installed plugin. Its names are English.
+- The Add menu holds the favorites of FL's plugin database, not every installed plugin. Its names are English. It does
+  not exist for us before FL was in front once, nor while the screen is locked.
+- Opening another project while the current one has changes brings up a question; `safeToEdit` is 0 until it is
+  answered.
 - Shortcuts are sent as key codes: the user's keyboard layout is not Latin.
 
 ## Recording automation
@@ -115,9 +125,10 @@ keep everything before event 237 (`ed 10`) as raw bytes.
 | Pattern | 65 number, 224 notes of 24 bytes; names, colours and lengths (193, 150, 164) follow after the first channel, each group behind a 65 |
 | Playlist | 233, 88 bytes a clip: start, 20480, item, length, 500 - track. Item is 20480 + pattern, or the channel of an automation or audio clip. |
 | Automation clip | A channel with points in 234, and an event 227 that links it to `0x8000 + parameter` of a channel. Serum 2's Macros 1 to 8 are 440 to 447. |
-| Mixer | 225, records of 12 bytes: 0, parameter, `0x7000` + 64 × insert + slot, value. `0x1fc0` is the volume (12800 unchanged), `0x1fc1` pan, `0x1fc2` separation, `0x1fd0` to `0x1fd2` the equalizer, `0x1f00` a slot's switch, `0x1f01` its mix. The insert numbered 501 is "Current". |
+| Mixer | 225, records of 12 bytes: 0, parameter, `0x7000` + 64 × insert + slot, value. `0x1fc0` is the volume (12800 unchanged), `0x1fc1` pan (±6400), `0x1fc2` separation (±64), `0x1fd0` to `0x1fd2` the equalizer (dB × 100), `0x1f00` a slot's switch, `0x1f01` its mix, `0x2000` + target the level of a send on the curve below, missing if unchanged. The insert numbered 501 is "Current". |
+| Mixer track | 204 its name, if it has one, right before 236; then its ten slots; 235 a byte per target it sends to, up to the last one |
 | Automated control | Links (227) name it by that same pair, the place being the channel's number for a channel (7 is its mute) and `0x4000` for the project (5 is the tempo). 216 holds the values at the start of the song in such records. |
-| Effect | Its slot ends with event 98; 212 repeats its insert and slot, 201 is its name |
+| Effect | Its slot ends with event 98; 212 repeats its insert and slot, 201 is its name, 213 its state. FL loads its own effects from a name alone, with an empty state. Most states are a version and one 32-bit number per knob (`effects.json`); a factory preset (`.fst`) holds the same in its 213. |
 | Playlist track | 238 (number first, byte 12 is 0 if muted), 43 (1 if it has a name), then 239 with that name |
 
 Do not rely on an event being there because `base.flp` has it: of 18 projects of the user, 12 lacked 252 and 253 after

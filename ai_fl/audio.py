@@ -23,6 +23,10 @@ MAX_SECONDS = 900
 SILENCE = -90.0
 SLICES = 16
 PARTIALS = 8
+# Seconds of the blocks that loudness is gated in, and of a passage: about one drop or chorus.
+GATED, PASSAGE = 0.4, 30.0
+# Samples to each side that a value between two samples is made from.
+PEAK_REACH = 16
 
 
 class AudioError(ValueError):
@@ -76,17 +80,41 @@ def _weighted_power(samples: np.ndarray, rate: int) -> np.ndarray:
     return power
 
 
-def loudness(samples: np.ndarray, rate: int) -> float:
-    """Integrated loudness in LUFS with the gating of BS.1770; -inf for silence."""
+def _block_power(samples: np.ndarray, rate: int, seconds: tuple[float, ...]) -> list[np.ndarray]:
+    """K-weighted power of blocks that start every 0.1 s, for each length of block."""
     total = np.concatenate([[0.0], np.cumsum(_weighted_power(samples, rate))])
-    size = min(len(samples), round(0.4 * rate))
-    starts = np.arange(0, len(samples) - size + 1, round(0.1 * rate))
-    blocks = (total[starts + size] - total[starts]) / size
+    found = []
+    for length in seconds:
+        size = min(len(samples), round(length * rate))
+        starts = np.arange(0, len(samples) - size + 1, round(0.1 * rate))
+        found.append((total[starts + size] - total[starts]) / size)
+    return found
+
+
+def _integrated(blocks: np.ndarray) -> float:
     for gate in (lambda: 10 ** ((-70 + 0.691) / 10), lambda: blocks.mean() / 10):
         blocks = blocks[blocks > gate()]
         if not len(blocks):
             return -math.inf
     return -0.691 + _db(blocks.mean())
+
+
+def loudness(samples: np.ndarray, rate: int) -> float:
+    """Integrated loudness in LUFS with the gating of BS.1770; -inf for silence."""
+    return _integrated(*_block_power(samples, rate, (GATED,)))
+
+
+def true_peak(samples: np.ndarray) -> float:
+    """The highest level of the curve through the samples, looked up at four times the rate as in BS.1770."""
+    reach = np.arange(1 - PEAK_REACH, PEAK_REACH + 1)
+    highest = float(np.abs(samples).max())
+    for between in (0.25, 0.5, 0.75):
+        away = reach - between
+        kernel = np.sinc(away) * np.cos(np.pi * away / (2 * PEAK_REACH)) ** 2
+        for channel in samples.T:
+            # "valid", because the start of an excerpt is not a jump from silence.
+            highest = max(highest, float(np.abs(np.convolve(channel, kernel, "valid")).max()))
+    return highest
 
 
 def _spectrum(samples: np.ndarray, rate: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -182,10 +210,15 @@ def analyze(path: Path, start: float = 0.0, seconds: float | None = None) -> dic
             bands[name]["correlation"] = round(float(cross[inside].sum()) / scale, 2) if scale else 1.0
     rolloff = freqs[audible][np.searchsorted(np.cumsum(both[audible]), 0.95 * total)]
 
-    lufs = loudness(samples, rate)
+    gated, passages = _block_power(samples, rate, (GATED, PASSAGE))
+    lufs = _integrated(gated)
+    result["loudness_lufs"] = round(lufs, 1) if math.isfinite(lufs) else None
+    if len(passages) > 1:
+        loudest = int(np.argmax(passages))
+        result["loudest_30s"] = {"lufs": round(-0.691 + _db(passages[loudest]), 1), "at": round(start + loudest / 10, 1)}
     result |= {
-        "loudness_lufs": round(lufs, 1) if math.isfinite(lufs) else None,
         "peak_dbfs": round(20 * math.log10(peak), 1),
+        "true_peak_dbtp": round(20 * math.log10(true_peak(samples)), 1),
         "crest_db": round(20 * math.log10(peak) - _db(mean), 1),
         "clipped_samples": int((np.abs(samples) >= 32767 / 32768).sum()),
         "attack_ms": round(_attack(samples, rate)),
@@ -220,7 +253,11 @@ def difference(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any] | 
         return None
     result = {
         key: round(other[key] - base[key], 1)
-        for key in ("loudness_lufs", "peak_dbfs", "crest_db", "attack_ms", "centroid_hz", "side_vs_mid_db")
+        for key in (
+            "loudness_lufs", "peak_dbfs", "true_peak_dbtp", "crest_db", "attack_ms", "centroid_hz", "side_vs_mid_db"
+        )
         if base.get(key) is not None and other.get(key) is not None
     }
+    if "loudest_30s" in base and "loudest_30s" in other:
+        result["loudest_30s_lufs"] = round(other["loudest_30s"]["lufs"] - base["loudest_30s"]["lufs"], 1)
     return result | {"bands_db": {n: round(other["bands"][n]["db"] - base["bands"][n]["db"], 1) for n in BANDS}}

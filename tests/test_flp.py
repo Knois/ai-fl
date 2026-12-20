@@ -12,7 +12,7 @@ import soundfile as sf
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ai_fl import mix, server
-from ai_fl.fl import flp, render
+from ai_fl.fl import effects, flp, render
 from ai_fl.fl.bridge import FLError
 from ai_fl.fl.flp import BASE, File, Parts
 from ai_fl.serum import build, catalog
@@ -572,6 +572,160 @@ def test_solo_plays_the_song_past_whatever_the_master_does(written, changed, tmp
     assert re.search(rb"\x9c(....)\x43", File.load(tmp_path / "solo.flp").raw, re.DOTALL)[1] == struct.pack("<I", 107500)
 
 
+def mixer(path):
+    """Name, targets and effects (slot, name, state) of every mixer track, as they lie in the file."""
+    rest, result = Parts.of(File.load(path)).rest, []
+    for number, place in enumerate(flp._inserts(rest)):
+        found = []
+        for slot, (begin, end) in enumerate(place.slots):
+            if begin < end:
+                assert struct.unpack_from("<II", flp._get(rest[begin:end], flp.PLACE)) == (number, slot)
+                found.append((slot, flp._words(rest[begin][1]), flp._get(rest[begin:end], flp.PLUGIN)))
+        targets = [to for to, on in enumerate(rest[place.routes][1]) if on]
+        result.append((flp._words(rest[place.name][1]) if place.name else None, targets, found))
+    return result
+
+
+CEILING = {"plugin": "fruity limiter", "settings": {"Ceiling": "-6 dB"}}
+SOFT = {"plugin": "Fruity Soft Clipper", "mix": 0.25, "on": False}
+
+
+def test_inserts_get_names_levels_sends_and_effects(written):
+    path, _ = written(
+        inserts=[
+            {"insert": 40, "name": "SPACE", "effects": [{"plugin": "Fruity Reeverb 2", "settings": {"Dry level": 0}}]},
+            {"insert": 30, "name": "PAD", "volume_db": -6, "pan": -0.5, "sends": {"40": -12}, "effects": [CEILING, SOFT]},
+            {"insert": 31, "to_master": False, "sends": {30: 0}},
+            {"insert": 0, "effects": [CEILING]},
+        ]
+    )
+    before, after = mixer(written()[0]), mixer(path)
+    assert [name for name, *_ in after[30:32]] == ["PAD", None] and after[40][0] == "SPACE"
+    assert [after[n][1] for n in (30, 31, 40)] == [[0, 40], [30], [0]]
+    limited = effects.state("Fruity Limiter", {"Ceiling": "-6 dB"})
+    assert after[30][2] == [(0, "Fruity Limiter", limited), (1, flp.CLIPPER, effects.state(flp.CLIPPER))]
+    # The clipper of the master goes behind what is asked for there.
+    assert [(slot, name) for slot, name, _ in after[0][2]] == [(0, "Fruity Limiter"), (1, flp.CLIPPER)]
+    for number in set(range(len(after))) - {0, 30, 31, 40}:
+        assert after[number] == before[number]
+
+    values, place = controls(path), 0x7000 + (30 << 6)
+    assert decibels(values[0x1FC0, place]) == pytest.approx(-6, abs=0.01) and values[0x1FC1, place] == -3200
+    assert decibels(values[0x2000 + 40, place]) == pytest.approx(-12, abs=0.01)
+    assert [values[0x1F01, place + slot] for slot in (0, 1)] == [12800, 3200]
+    assert [values[0x1F00, place + slot] for slot in (0, 1)] == [1, 0]
+
+
+def test_effects_take_the_free_slots_of_the_base(written, tmp_path):
+    first, summary = written(inserts=[{"insert": 2, "effects": [CEILING]}])
+    ducking = {slot: "Fruity Balance" for slot in (8, 9, 10)}
+    assert summary["inserts"] == [{"insert": 2, "name": "BASS\u20061", "slots": {1: "Fruity Limiter"} | ducking, "sends_to": [0]}]
+    again = flp.write(tmp_path / "next.flp", **following(base=first, inserts=[{"insert": 2, "effects": [SOFT]}]))
+    assert again["inserts"][0]["slots"] == {1: "Fruity Limiter", 2: flp.CLIPPER} | ducking
+
+
+DUCK = CEILING | {"sidechain": 11}
+
+
+def heard(path, number, slot=0):
+    """The insert that the effect in a slot listens to."""
+    tracks = mixer(path)
+    state = next(state for at, _, state in tracks[number][2] if at == slot)
+    place = struct.unpack_from("<I", state, effects.SIDECHAIN["Fruity Limiter"])[0]
+    return [i for i, (_, targets, _) in enumerate(tracks) if number in targets][place - 1]
+
+
+def test_a_sidechain_is_a_silent_send_that_the_effect_listens_to(written):
+    path, _ = written(inserts=[{"insert": 30, "effects": [DUCK]}, {"insert": 5, "sends": {30: -3}}])
+    assert mixer(path)[11][1] == [0, 30] and controls(path)[0x2000 + 30, 0x7000 + (11 << 6)] == 0
+    assert heard(path, 30) == 11
+
+
+def test_a_sidechain_of_the_base_stays_with_its_insert(written, tmp_path):
+    first, _ = written(inserts=[{"insert": 30, "effects": [DUCK]}])
+    more = [{"insert": 5, "sends": {30: -3}}, {"insert": 30, "effects": [CEILING | {"sidechain": 7}]}]
+    flp.write(tmp_path / "next.flp", **following(base=first, inserts=more))
+    assert (heard(tmp_path / "next.flp", 30), heard(tmp_path / "next.flp", 30, 1)) == (11, 7)
+
+
+def test_a_sidechain_on_the_master(written, tmp_path):
+    """Whatever the order in which the inserts are named."""
+    ducked, apart = {"insert": 0, "effects": [DUCK]}, {"insert": 11, "to_master": False, "sends": {3: 0}}
+    for inserts in ([ducked, apart], [apart, ducked]):
+        path, _ = written(inserts=inserts)
+        assert heard(path, 0) == 11 and mixer(path)[11][1] == [0, 3]
+        assert controls(path)[0x2000, 0x7000 + (11 << 6)] == 0
+    first, _ = written(inserts=[ducked])
+    with pytest.raises(FLError, match="Fruity Limiter on insert 0 of the base listens to insert 11; let that send there"):
+        flp.write(tmp_path / "next.flp", **following(base=first, inserts=[apart]))
+
+
+def test_an_insert_goes_back_to_the_master(written, tmp_path):
+    first, _ = written(inserts=[{"insert": 30, "to_master": False, "sends": {31: 0}}])
+    flp.write(tmp_path / "next.flp", **following(base=first, inserts=[{"insert": 30, "to_master": True}]))
+    assert mixer(tmp_path / "next.flp")[30][1] == [0, 31]
+
+
+def test_what_is_null_was_not_asked_for(written):
+    nothing = dict.fromkeys(("name", "volume_db", "pan", "effects", "sends", "to_master"))
+    effect = {"plugin": flp.CLIPPER} | dict.fromkeys(("preset", "settings", "mix", "on", "sidechain"))
+    assert mixer(written(inserts=[{"insert": 30, **nothing}])[0]) == mixer(written()[0])
+    path, _ = written(inserts=[{"insert": 30, "effects": [effect]}])
+    assert controls(path)[0x1F00, 0x7000 + (30 << 6)] == 1
+
+
+def test_an_automated_fader_starts_where_it_is_put(written, changed, tmp_path):
+    place = 0x7000 + (30 << 6)
+    record = struct.pack("<IHHi", 0, flp.VOLUME, place, 12800)
+    base = changed(written()[0], lambda events: [(k, v + record if k == flp.START else v) for k, v in events])
+    flp.write(tmp_path / "next.flp", **following(base=base, inserts=[{"insert": 30, "volume_db": -6}]))
+    for kind in (flp.START, flp.MIXER):
+        assert decibels(controls(tmp_path / "next.flp", kind)[flp.VOLUME, place]) == pytest.approx(-6, abs=0.01)
+
+
+def test_a_mixer_without_records_of_a_slot(written, changed, tmp_path):
+    place = 0x7000 + (30 << 6)
+
+    def without(events):
+        rows = [r for r in struct.iter_unpack("<IHHi", flp._get(events, flp.MIXER)) if r[2] != place or r[1] >> 8 != 0x1F]
+        return [(k, b"".join(struct.pack("<IHHi", *r) for r in rows) if k == flp.MIXER else v) for k, v in events]
+
+    base = changed(written()[0], without)
+    assert (0x1F00, place) not in controls(base)
+    flp.write(tmp_path / "next.flp", **following(base=base, inserts=[{"insert": 30, "effects": [SOFT]}]))
+    assert [controls(tmp_path / "next.flp")[kind, place] for kind in (0x1F00, 0x1F01)] == [0, 3200]
+
+
+@pytest.mark.parametrize(
+    ("inserts", "message"),
+    [
+        ([{"name": "A"}], "an insert lacks insert"),
+        ([{"insert": 400}], "the insert must be a whole number from 0 to"),
+        ([{"insert": 30}, {"insert": 30}], "insert 30 is given twice"),
+        ([{"insert": 30, "pan": 2}], "pan of insert 30 goes from -1 to 1"),
+        ([{"insert": 30, "volume_db": 12}], "volume_db of insert 30 is a number of dB up to 5.6, not 12"),
+        ([{"insert": 30, "sends": {31: 0}}, {"insert": 31, "sends": {30: 0}}], "the sound of insert 30 would come back to it"),
+        ([{"insert": 30, "effects": [SOFT] * 11}], "insert 30 has only 10 free effect slots, not 11"),
+        ([{"insert": 30, "effects": [SOFT | {"mix": 50}]}], "the mix of Fruity Soft Clipper goes from 0 to 1, not 50"),
+        ([{"insert": 30, "effects": [SOFT | {"on": "false"}]}], "on of Fruity Soft Clipper is true or false, not 'false'"),
+        ([{"insert": 30, "effects": [SOFT | {"sidechain": 11}]}], "Fruity Soft Clipper cannot take a sidechain"),
+        ([{"insert": 30, "effects": [{"plugin": "Serum 2 FX"}]}], "there is no effect 'Serum 2 FX'"),
+        ([{"insert": 30, "effects": [{"plugin": flp.CLIPPER, "settings": ["x"]}]}], "the settings of Fruity Soft Clipper are"),
+        ([{"insert": 30, "effects": "reverb"}], "an effect on insert 30 must be an object"),
+        ([{"insert": 30, "sends": {"REVERB": -6}}], "the target of a send of insert 30 must be a whole number .* not 'REVERB'"),
+        ([{"insert": 30, "sends": {"40": None}}], "the send from 30 to 40 is a number of dB up to 5.6, not None"),
+        ([{"insert": 30, "sends": [40]}], "the sends of insert 30 look like"),
+        ([{"insert": 30, "pan": "left"}], "pan of insert 30 goes from -1 to 1, not 'left'"),
+        ([{"insert": 0, "sends": {"40": 0}}], "insert 0 is the master, which sends nowhere"),
+        ([{"insert": 0, "effects": [{"plugin": "soft clipper"}]}], "gets a Fruity Soft Clipper from inserts and from master"),
+    ],
+)
+def test_mistakes_in_inserts(tmp_path, inserts, message):
+    with pytest.raises(FLError, match=message):
+        flp.write(tmp_path / "song.flp", **song(inserts=inserts))
+    assert not list(tmp_path.iterdir())
+
+
 def test_a_mixer_of_another_form_is_refused(written, changed, tmp_path):
     path, _ = written()
     for value, message in ((b"", "no master fader"), (bytes(13), "a form this tool does not know")):
@@ -727,8 +881,9 @@ def test_the_tool_builds_sounds_and_names_what_is_wrong(tmp_path):
         str(output), 99, [{"name": "Two", "sound": {"osc_a": {"volume": 0.5}}}],
         [{"name": "P", "bars": 1, "notes": {"Two": [[60, 0, 1]]}}], [{"pattern": "P", "track": 2, "bar": 1}],
         [{"name": "A", "channel": "Two", "macro": 1, "track": 3, "points": [[1, 0], [2, 1]]}], {2: "Pads"},
-        {"threshold": 0.5}, str(tmp_path / "song.flp"),
+        {"threshold": 0.5}, str(tmp_path / "song.flp"), [{"insert": 30, "name": "BUS"}],
     )
+    assert mixer(output)[30][0] == "BUS"
     assert list(named(output)) == ["", "kick chain", "snare chain", "Solo", "Two", "A"]
     assert master_effects(output) == [(flp.CLIPPER, struct.pack("<II", 64, 128))]
     assert flp._text("Pads") in [value for kind, value in File.load(output).events if kind == flp.TRACK_NAME]

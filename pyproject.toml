@@ -27,7 +27,7 @@ build-backend = "setuptools.build_meta"
 packages = ["ai_fl", "ai_fl.fl", "ai_fl.serum"]
 
 [tool.setuptools.package-data]
-"ai_fl.fl" = ["base.flp"]
+"ai_fl.fl" = ["base.flp", "effects.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

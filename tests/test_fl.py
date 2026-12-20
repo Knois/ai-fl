@@ -10,6 +10,7 @@ import types
 
 import pytest
 
+from ai_fl import mix
 from ai_fl.fl import bridge, desktop, notes, studio
 from ai_fl.fl.bridge import Bridge, FLError
 
@@ -45,7 +46,15 @@ class FakeFL:
         self.front = "Finder"
         self.position, self.playing, self.recording, self.song_mode = 0, False, False, False
         self.automation, self.asks, self.filter = {}, False, True
-        self.levels = {}
+        self.levels, self.texts = {}, {}
+        self.routes, self.slots = {(4, 0): 0.8}, {(4, 0): [1, 1.0]}
+
+    def route(self, source, target, on):
+        # FL does not make a loop, and says nothing.
+        if on and (target, source) not in self.routes:
+            self.routes.setdefault((source, target), 0.8)
+        elif not on:
+            self.routes.pop((source, target), None)
 
     def later(self, change):
         if not self.safe:
@@ -85,6 +94,9 @@ class FakeFL:
     def rec_event(self, event, value, flags):
         if event == 5:
             self.later(lambda: setattr(self, "tempo", value))
+        elif event & 0xFFFF == 0x1F00:
+            track, slot = divmod((event >> 16) - 0x7000, 64)
+            self.later(lambda: self.slots[track, slot].__setitem__(0, value))
         elif 0x18000 <= event < 0x20000:
             self.knobs[event - 0x18000] = value / 2**30
             if self.recording and self.playing and self.filter and self.safe:
@@ -106,6 +118,8 @@ class FakeFL:
         v = self.knobs.get(knob, 0.0)
         if math.isnan(v):
             return "Nan"
+        if knob in self.texts:
+            return self.texts[knob](v)
         return {
             0: f"{20 * 1000**v:.1f} Hz" if v < 0.566 else f"{20 * 1000**v / 1000:.2f} kHz",
             1: f"{v * 100:.0f}% [{'-∞' if v == 0 else f'{20 * math.log10(v):.1f}'} dB] ",
@@ -153,6 +167,7 @@ def fake_modules(fl, send):
             SONGLENGTH_ABSTICKS=2,
             PEAK_LR=2,
             REC_Mixer_Vol=0x70001FC0,
+            REC_Plug_Mute=0x70001F00,
         ),
         module(
             "general",
@@ -228,6 +243,15 @@ def fake_modules(fl, send):
             trackNumber=lambda: fl.track,
             setActiveTrack=lambda i: fl.later(lambda: setattr(fl, "track", i)),
             getTrackPeaks=lambda i, mode: fl.levels.get(i, 0.0) if fl.playing else 0.0,
+            getRouteSendActive=lambda i, to: (i, to) in fl.routes,
+            getRouteToLevel=lambda i, to: fl.routes[i, to],
+            setRouteTo=lambda i, to, on, update: fl.later(lambda: fl.route(i, to, on)),
+            setRouteToLevel=lambda i, to, v: fl.later(lambda: fl.routes.__setitem__((i, to), v)),
+            getPluginMuteState=lambda i, slot: fl.slots[i, slot][0],
+            setPluginMuteState=lambda i, slot, v: fl.later(lambda: fl.slots[i, slot].__setitem__(0, 0)),
+            getTrackPluginId=lambda i, slot: (64 * i + slot) << 16,
+            getPluginMixLevel=lambda i, slot: fl.slots[i, slot][1],
+            setPluginMixLevel=lambda i, slot, v: fl.later(lambda: fl.slots[i, slot].__setitem__(1, v)),
         ),
         module(
             "plugins",
@@ -777,6 +801,104 @@ def test_impossible_automation(recorder, fl):
     with pytest.raises(FLError, match="give its slot"):
         recorder.automate("Mix", [(0, 0.1), (4, 0.9)], track=4)
     assert not fl.automation
+
+
+def choice(*options):
+    return lambda v: options[min(int(v * len(options)), len(options) - 1)]
+
+
+@pytest.mark.parametrize(
+    ("text", "wanted", "now"),
+    [
+        (lambda v: f"{30 * v - 30:.1f}dB" if v else "-InfdB", "-6 dB", "-6.0dB"),
+        (lambda v: f"{30 * v - 30:.1f}dB" if v else "-InfdB", "-inf dB", "-InfdB"),
+        (lambda v: f"{1 / (1 - v):.1f}:1" if v < 1 else "Inf:1", "4:1", "4.0:1"),
+        (lambda v: f"{int(v * 16)}:{int(v * 768) % 48:02}", "3:24", "3:24"),
+        (lambda v: f"{20 * 150**v:.0f}Hz" if v > 0.01 else "Off", "250 Hz", "250Hz"),
+        (lambda v: f"{20 * 150**v:.0f}Hz" if v > 0.01 else "Off", "off", "Off"),
+        (lambda v: f"{abs(200 * v - 100):.0f}% {'left' if v < 0.5 else 'right'}", "50% left", "50% left"),
+        (lambda v: f"{100 - 100 * v:.0f}% Dry / {100 * v:.0f}% Wet", "0% Dry / 100% Wet", "0% Dry / 100% Wet"),
+        (lambda v: f"{100 - 100 * v:.0f}% Dry / {100 * v:.0f}% Wet", "35% Dry / 65% Wet", "35% Dry / 65% Wet"),
+        (lambda v: f"{100 - abs(200 * v - 100):.0f}%", "0%", "0%"),
+        (lambda v: f"{abs(200 * v - 100):.0f}%", "100%", "100%"),
+        (choice("1/32", "1/16", "1/8", "1/4", "1/2", "1 bar", "4 bar"), "1/4", "1/4"),
+        (choice("1/32", "1/16", "1/8", "1/4", "1/2", "1 bar", "4 bar"), "1/32", "1/32"),
+        (choice("12 dB/oct", "24 dB/oct", "6 dB/oct"), "24 dB/oct", "24 dB/oct"),
+        (lambda v: f"{27.5 * 2 ** (v * 8):.0f} Hz (A{int(v * 8)})", "440 Hz", "440 Hz (A4)"),
+    ],
+)
+def test_texts_as_effects_show_them(app, fl, text, wanted, now):
+    fl.texts[700] = text
+    done = app.set_parameters(app.plugin(track=4, slot=1), {"Filter 1 Res": wanted})
+    assert done["changed"][0]["now"] == now
+
+
+@pytest.mark.parametrize(
+    ("text", "wanted", "message"),
+    [
+        (lambda v: "", "1 kHz", "shows no text to go by; give a position 0..1"),
+        (lambda v: f"{abs(200 * v - 100):.0f}% {'left' if v < 0.5 else 'right'}", "50%", "could mean several things"),
+        (lambda v: f"{30 * v - 30:.1f}dB" if v else "-InfdB", "3 dB", "out of reach: it goes from -InfdB to 0.0dB"),
+    ],
+)
+def test_texts_that_lead_nowhere_leave_the_knob_alone(app, fl, text, wanted, message):
+    fl.texts[700] = text
+    with pytest.raises(FLError, match=message):
+        app.set_parameters(app.plugin(track=4, slot=1), {"Filter 1 Res": wanted})
+    assert fl.knobs[700] == 0.1 and not app._changes
+
+
+def test_sends(app, fl):
+    shown = app.set_mixer_track(4, sends={0: False, 20: -12, 21: True})
+    assert shown["sends"] == {20: -12, 21: 0}
+    assert fl.routes[4, 20] == pytest.approx(0.8 * mix.knob(-12)) and (4, 0) not in fl.routes
+    assert app.set_mixer_track(4, sends={20: -3})["sends"][20] == -3
+    app.undo()
+    app.undo()
+    assert fl.routes == {(4, 0): 0.8}
+    fl.routes[30, 4] = 0.8
+    before = dict(fl.routes)
+    for sends, message in (
+        ({0: False, 30: True}, "did not switch the route from mixer track 4 to 30; it refuses one that leads back"),
+        ({20: 9}, "up to 5.6 dB"),
+        ({200: True}, "cannot send to 200; the others are numbered 0..126"),
+        ({4: 0}, "cannot send to 4"),
+    ):
+        writes = len(app._changes)
+        with pytest.raises(FLError, match=message):
+            app.set_mixer_track(4, name="PAD", sends=sends)
+        assert fl.routes == before and len(app._changes) == writes
+
+
+def test_undo_of_sends_puts_back_what_was_changed_and_no_more(app, fl):
+    fl.routes = {(4, 0): 0.3, (4, 20): 0.5, (4, 21): 0.6}
+    app.set_mixer_track(4, sends={0: False, 20: -3, 21: True})
+    fl.routes[4, 21] = 0.1  # by the user
+    app.undo()
+    assert fl.routes == {(4, 0): 0.3, (4, 20): 0.5, (4, 21): 0.1}
+
+
+@pytest.mark.parametrize("ask", [{"sends": {20: -12}}, {"on": False}, {"mixed": 0.5}])
+def test_mixer_changes_that_fl_ignores_are_reported(app, fl, ask, monkeypatch):
+    fl.routes[4, 20] = 0.8
+    later = fl.later
+    monkeypatch.setattr(fl, "later", lambda change: later(lambda: None))
+    with pytest.raises(FLError, match="FL Studio did not (take the level|change the slot)"):
+        app.set_mixer_track(4, **ask) if "sends" in ask else app.effect_slot(4, 1, **ask)
+    assert not app._changes
+
+
+def test_effect_slot(app, fl):
+    assert app.effect_slot(4, 1) == {"track": 4, "slot": 1, "plugin": "Fruity Limiter", "on": True, "mix": 1}
+    assert app.effect_slot(4, 1, on=False, mixed=0.3)["on"] is False and fl.slots[4, 0] == [0, 0.3]
+    app.undo()
+    assert fl.slots[4, 0] == [1, 1.0]
+    app.effect_slot(4, 1, on=False)
+    fl.slots[4, 0][1] = 0.4  # by the user
+    app.undo()
+    assert fl.slots[4, 0] == [1, 0.4]
+    with pytest.raises(FLError, match="no plugin there"):
+        app.effect_slot(4, 2)
 
 
 def test_readings_that_are_not_numbers(app, fl):

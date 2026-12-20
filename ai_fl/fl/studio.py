@@ -13,9 +13,11 @@ from dataclasses import dataclass
 from math import isfinite, log10
 from typing import Any
 
+from .. import mix
 from . import desktop
 from .bridge import Bridge, FLError
 from .desktop import Kind
+from .knobs import Scale
 from .notes import NoteScript, readable, rows
 
 Call = list[Any]
@@ -44,6 +46,8 @@ RECORD_HELP = (
     "record button again to switch it off, and repeat the request"
 )
 MASTER = 0
+# Where the faders of the mixer are at 0 dB, and how far a send goes up.
+UNITY, SEND_TOP = 0.8, 5.6
 PIANO_ROLL = 3
 
 
@@ -75,18 +79,6 @@ class Change:
     label: str
     session: str | None
     restore: Callable[[], None]
-
-
-def reading(text: str, unit: str | None = None) -> tuple[float, str] | None:
-    """The number shown on a knob, in base units: '1.2 kHz' is (1200, 'hz')."""
-    scales = {"khz": ("hz", 1000.0), "s": ("ms", 1000.0), "sec": ("ms", 1000.0)}
-    found = []
-    for number, suffix in re.findall(r"([-+]?(?:\d+(?:[.,]\d+)?|inf|∞))\s*([a-zA-Z%°]*)", text):
-        name, scale = scales.get(suffix.lower(), (suffix.lower(), 1.0))
-        found.append((float(number.replace(",", ".").replace("∞", "inf")) * scale, name))
-    if unit:
-        found = [item for item in found if item[1] == unit]
-    return found[0] if found else None
 
 
 class Studio:
@@ -121,7 +113,7 @@ class Studio:
         try:
             attempt()
         except FLError:
-            # When this fails too, FL is gone and the record stays for a later undo.
+            # When this fails too, the record stays for a later undo.
             restore()
             self._changes.pop()
             raise
@@ -360,7 +352,7 @@ class Studio:
         volume_db: float | None = None,
         pan: float | None = None,
         mute: bool | None = None,
-        sends: dict[int, bool] | None = None,
+        sends: dict[int, bool | float] | None = None,
     ) -> dict[str, Any]:
         old = self._read(
             ["mixer", "getTrackName", [track]],
@@ -372,15 +364,10 @@ class Studio:
             (_pan(pan), lambda v: ["mixer", "setTrackPan", [track, v, 0]]),
             (mute, lambda v: ["mixer", "muteTrack", [track, int(v)]]),
         ]
-        self._apply(f"mixer track {track}", setters, old)
+        # First what may be refused.
         if sends:
-            before = self._read(*(["mixer", "getRouteSendActive", [track, to]] for to in sends))
-            route = ["mixer", "setRouteTo"]
-            self._change(
-                f"mixer track {track} sends",
-                [[*route, [track, to, int(on), True]] for to, on in sends.items()],
-                [[*route, [track, to, int(on), True]] for to, on in zip(sends, before, strict=True)],
-            )
+            self._route(track, sends)
+        self._apply(f"mixer track {track}", setters, old)
         if volume_db is not None:
             self._volume(
                 f"mixer track {track} volume",
@@ -388,7 +375,92 @@ class Studio:
                 lambda mode: ["mixer", "getTrackVolume", [track, mode]],
                 lambda v: ["mixer", "setTrackVolume", [track, v, 0]],
             )
-        return self._tracks(track, track + 1)[0]
+        return self._tracks(track, track + 1)[0] | {"sends": self._sends(track)}
+
+    def _sends(self, track: int) -> dict[int, float | None]:
+        """The tracks this one goes to, with the level in dB."""
+        span = [0, self._read(["mixer", "trackCount", []])[0]]
+        active, levels = self._read(
+            ["mixer", "getRouteSendActive", [track, None], span],
+            ["mixer", "getRouteToLevel", [track, None], span],
+            soft=True,
+        )
+        return {to: _db(mix.knob_db(level / UNITY)) for to, (on, level) in enumerate(zip(active, levels)) if on}
+
+    def _route(self, track: int, sends: dict[int, bool | float]) -> None:
+        count = self._read(["mixer", "trackCount", []])[0]
+        wanted: list[tuple[int, int, float | None]] = []
+        for to, value in sends.items():
+            if not 0 <= to < count or to == track:
+                raise FLError(f"mixer track {track} cannot send to {to}; the others are numbered 0..{count - 1}")
+            if isinstance(value, bool):
+                wanted.append((to, int(value), None))
+            elif value > SEND_TOP:
+                raise FLError(f"a send goes up to {SEND_TOP} dB")
+            else:
+                wanted.append((to, 1, UNITY * mix.knob(value)))
+
+        def look() -> list[tuple[int, float | None]]:
+            # A route that is off has no level: asking for it is an error.
+            active, levels = (
+                self._read(*(["mixer", getter, [track, to]] for to in sends), soft=True)
+                for getter in ("getRouteSendActive", "getRouteToLevel")
+            )
+            return list(zip(active, levels))
+
+        def write(rows: list[tuple[int, int, float | None]]) -> None:
+            self._write(*(["mixer", "setRouteTo", [track, to, on, True]] for to, on, _ in rows))
+            there = [on for on, _ in look()]
+            levels = [(to, level) for (to, on, level), now in zip(rows, there) if on and now and level is not None]
+            if levels:
+                self._write(*(["mixer", "setRouteToLevel", [track, *pair]] for pair in levels))
+
+        def change() -> None:
+            write(wanted)
+            for (to, on, level), (active, shown) in zip(wanted, look()):
+                if bool(active) != bool(on):
+                    raise FLError(
+                        f"FL Studio did not switch the route from mixer track {track} to {to}; it refuses one that leads back"
+                    )
+                if level is not None and abs(shown - level) > 0.01:
+                    raise FLError(f"FL Studio did not take the level of the send from mixer track {track} to {to}")
+
+        # What stays as it is, the level of a route that is only switched on, is the user's to change meanwhile.
+        old = [
+            (to, on, None if on and sends[to] is True else level) for to, (on, level) in zip(sends, look(), strict=True)
+        ]
+        self._try(f"mixer track {track} sends", lambda: write(old), change)
+
+    def effect_slot(
+        self, track: int, slot: int, on: bool | None = None, mixed: float | None = None
+    ) -> dict[str, Any]:
+        """Switch an effect on or off and blend it with the dry sound."""
+        plugin, place = self.plugin(track=track, slot=slot), [track, slot - 1]
+        look = [["mixer", "getPluginMuteState", place], ["mixer", "getPluginMixLevel", place]]
+        base, plug, update, control = self._read(
+            ["midi", "REC_Plug_Mute", []], ["mixer", "getTrackPluginId", place],
+            ["midi", "REC_UpdateValue", []], ["midi", "REC_UpdateControl", []],
+        )  # fmt: skip
+
+        def write(active: bool | None, level: float | None) -> None:
+            if active is not None:
+                # mixer.setPluginMuteState switches off whatever it is given.
+                self._write(["general", "processRECEvent", [base + plug, int(active), update | control]])
+            if level is not None:
+                self._write(["mixer", "setPluginMixLevel", [*place, level]])
+
+        def change() -> None:
+            write(on, mixed)
+            now, level = self._read(*look)
+            if (on is not None and bool(now) != on) or (mixed is not None and abs(level - mixed) > 0.01):
+                raise FLError(f"FL Studio did not change the slot of {plugin.name} on mixer track {track}")
+
+        if on is not None or mixed is not None:
+            was, before = self._read(*look)
+            old = None if on is None else bool(was), None if mixed is None else before
+            self._try(f"{plugin.name} on mixer track {track}", lambda: write(*old), change)
+        active, level = self._read(*look)
+        return {"track": track, "slot": slot, "plugin": plugin.name, "on": bool(active), "mix": round(level, 3)}
 
     def _apply(
         self, label: str, setters: list[tuple[Any, Callable[[Any], Call]]], old: list[Any]
@@ -657,30 +729,43 @@ class Studio:
         self, plugin: Plugin, number: int, name: str, text: str, write: Callable[[float], None]
     ) -> None:
         shown = lambda: self._values(plugin, [number])[0][1]  # noqa: E731
-        # One number with a unit; anything else, like "1/4", is the name of a step.
-        target = reading(text) if re.fullmatch(r"\s*[-+]?\d+([.,]\d+)?\s*[a-zA-Z%°]*\s*", text) else None
-        if target:
-            value, unit = target
-
-            def read() -> float:
-                now = reading(shown(), unit or None)
-                if now is None:
-                    raise FLError(f"{name} shows {shown()!r}, not a number in {unit or 'plain units'}")
-                return now[0]
-
-            self._seek(value, write, read, tolerance=abs(value) * 0.01 + 1e-3, label=f"{name} {text}")
-            return
-        wanted = text.strip().lower()
-        seen: dict[str, int] = {}
-        # Both ends, then ever finer steps: switches and short lists are found at once.
-        for step in sorted(range(129), key=lambda n: (-(n & -n or 128), n)):
-            write(step / 128)
-            now = shown()
-            if now.lower() == wanted:
+        seen: dict[float, str] = {}
+        # Both ends, then ever finer steps: most numbers lie between the ends, and switches have few positions.
+        for steps in (1, 4, 16, 128):
+            for position in (step / steps for step in range(steps + 1)):
+                if position not in seen:
+                    write(position)
+                    seen[position] = shown()
+            scale = Scale(name, sorted(seen.items()))
+            try:
+                self._go_to(scale, text, write, shown)
                 return
-            seen[now] = min(step, seen.get(now, step))
-        options = sorted(seen, key=lambda option: seen[option])
-        raise FLError(f"{name} never shows {text!r}; it shows: {', '.join(options)}")
+            except FLError:
+                if steps == 128 or (steps >= 16 and (not any(seen.values()) or scale.settled(text))):
+                    raise
+
+    def _go_to(
+        self, scale: Scale, text: str, write: Callable[[float], None], shown: Callable[[], str]
+    ) -> None:
+        """Set a knob to what it shows somewhere, going by the positions that are known so far."""
+        low, high = scale.find(text)
+        if low == high:
+            write(low)
+            # Two known positions that show the same may have something else between them.
+            if not scale.matches(now := shown(), text):
+                raise FLError(f"{scale.name} shows {now!r} where {text} was expected")
+            return
+        target = scale.target(text)
+
+        def read() -> float:
+            now = shown()
+            value = scale.read(now, target)
+            if value is None:
+                raise FLError(f"{scale.name} shows {now!r} where {text} was expected")
+            return value
+
+        tolerance = abs(target.number) * 0.01 + 1e-3
+        self._seek(target.number, write, read, tolerance, f"{scale.name} {text}", (low, high))
 
     @staticmethod
     def _seek(
@@ -689,16 +774,17 @@ class Studio:
         read: Callable[[], float],
         tolerance: float,
         label: str,
+        between: tuple[float, float] = (0.0, 1.0),
     ) -> None:
         """Find the knob position whose reading is the target, by bisection."""
         ends = []
-        for position in (0.0, 1.0):
+        for position in between:
             write(position)
             ends.append(read())
         rising = ends[1] >= ends[0]
         if not min(ends) - tolerance <= target <= max(ends) + tolerance:
             raise FLError(f"{label} is out of reach: the range is {min(ends):g}..{max(ends):g}")
-        low, high, best = 0.0, 1.0, (float("inf"), 0.0)
+        low, high, best = *between, (float("inf"), 0.0)
         for _ in range(18):
             middle = (low + high) / 2
             write(middle)

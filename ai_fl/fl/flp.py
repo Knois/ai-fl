@@ -1,10 +1,10 @@
 """Reads FL Studio project files and writes new ones.
 
 FL's API cannot load a preset into Serum, place a clip or save, but a project file holds all of
-it. The format is undocumented: docs/fl-studio.md tells what was found. So nothing is made from
-scratch here. base.flp, saved by FL, holds one Serum, one linked automation clip and one master
-clipper, and the new ones are copies of those with other contents. The mixer comes from there too,
-or from a project of the user.
+it. The format is undocumented: docs/fl-studio.md tells what was found. So channels, automation
+clips and the master clipper are not made from scratch: base.flp, saved by FL, holds one of each,
+and the new ones are copies of those with other contents. The mixer comes from there too, or from a
+project of the user.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from .. import mix
 from ..serum import build, catalog
 from ..serum.container import Preset, PresetError, pack, unpack
 from ..serum.render import processor_tree
+from . import effects
 from .bridge import FLError
 from .notes import pitch
 
@@ -37,6 +38,8 @@ PATTERN_NAME, SAMPLE, KIND, NAME, PLACE, PLUGIN, START, LEVELS, NOTES = 193, 196
 MIXER, LINK_TARGET, LINK, GROUP_NAME, PLAYLIST, CURVE, HEAD_END, TRACK, TRACK_NAME = (
     225, 226, 227, 231, 233, 234, 237, 238, 239
 )
+# What a mixer track has beside its slots. The routes are one byte for every mixer track up to the last that is reached.
+INSERT_NAME, ROUTES, INSERT_FLAGS = 204, 235, 236
 # Two numbers for every pattern, which FL does without.
 PATTERN_REST = {252, 253}
 
@@ -49,8 +52,11 @@ CONTROL = struct.Struct("<IHHi")
 PROJECT, MASTER = 0x4000, 0x7000
 MUTE, MAIN_VOLUME, TEMPO = 7, (0, PROJECT), (5, PROJECT)
 SLOT_ON, SLOT_MIX, VOLUME = 0x1F00, 0x1F01, 0x1FC0
+PAN, PAN_FULL = 0x1FC1, 6400
 # Pan, stereo separation and the three bands of the equalizer.
-TONE = (0x1FC1, 0x1FC2, 0x1FD0, 0x1FD1, 0x1FD2)
+TONE = (PAN, 0x1FC2, 0x1FD0, 0x1FD1, 0x1FD2)
+# The level of a route to mixer track n; there is no record of one that is unchanged.
+SEND = 0x2000
 
 CLIPPER = "Fruity Soft Clipper"
 # Chunks of the wrapper: the VST3 class id, which no renaming in FL changes, and the state.
@@ -422,6 +428,10 @@ def _slots(rest: list[Event]) -> list[tuple[int, int]]:
     return list(zip([first, *(mark + 1 for mark in marks)], marks))
 
 
+def _master_effects(rest: list[Event]) -> list[str]:
+    return [_words(rest[begin][1]) for begin, end in _slots(rest) if begin < end]
+
+
 def _without_master_effects(rest: list[Event]) -> list[Event]:
     gone = {i for begin, end in _slots(rest) for i in range(begin, end)}
     return [event for i, event in enumerate(rest) if i not in gone]
@@ -455,6 +465,204 @@ def _with_clipper(rest: list[Event], threshold: float, output_db: float) -> list
     working = {(SLOT_ON, MASTER + slot): 1, (SLOT_MIX, MASTER + slot): FADER_FULL}
     rest = rest[:begin] + clipper + rest[end:]
     return [(kind, _with_controls(value, working) if kind == MIXER else value) for kind, value in rest]
+
+
+@dataclass
+class Insert:
+    """Where one mixer track lies among the events: its name if it has one, its slots and its routes."""
+
+    name: int | None
+    flags: int
+    slots: list[tuple[int, int]]
+    routes: int
+
+
+def _inserts(rest: list[Event]) -> list[Insert]:
+    """All mixer tracks by number, 0 being the master. The last one is "Current"."""
+    result: list[Insert] = []
+    name, flags, begin = None, 0, 0
+    slots: list[tuple[int, int]] = []
+    for i, (kind, _) in enumerate(rest):
+        if kind == INSERT_NAME:
+            name = i
+        elif kind == INSERT_FLAGS:
+            flags, begin, slots = i, i + 1, []
+        elif kind == SLOT_END:
+            slots.append((next((j for j in range(begin, i) if rest[j][0] == KIND), i), i))
+            begin = i + 1
+        elif kind == ROUTES:
+            result.append(Insert(name, flags, slots, i))
+            name = None
+    if not result:
+        raise FLError("the project has no mixer")
+    return result
+
+
+def _effect(name: str, state: bytes, insert: int, slot: int) -> list[Event]:
+    place = struct.pack("<13I", insert, slot, 2, 0, 0x40, 0, 0, 0, 0, 0x10, 0x80, 0x9C, 0x41)
+    return [(KIND, _text(name)), (PLACE, place), (155, _u32(0)), (COLOR, _u32(DEFAULT_COLOR)), (41, b"\0"), (PLUGIN, state)]
+
+
+def _set_controls(parts: Parts, wanted: dict[tuple[int, int], int]) -> None:
+    """Set controls of the mixer, also where automation made FL keep their value at the start of the song."""
+    if sum(kind == MIXER for kind, _ in parts.rest) != 1:
+        raise FLError("the project's mixer has a form this tool does not know")
+    known = _controls(_get(parts.rest, MIXER))
+    new = b"".join(CONTROL.pack(0, *key, value) for key, value in wanted.items() if key not in known)
+    parts.rest = [(kind, _with_controls(value, wanted) + new if kind == MIXER else value) for kind, value in parts.rest]
+    parts.lead = [(kind, _with_controls(value, wanted) if kind == START else value) for kind, value in parts.lead]
+
+
+def with_effects(parts: Parts, chains: dict[int, list[dict[str, Any]]]) -> None:
+    """Put effects into the first free slots of mixer tracks. Each has a plugin and its state, and may have on and mix."""
+    inserts, result = _inserts(parts.rest), list(parts.rest)
+    wanted: dict[tuple[int, int], int] = {}
+    for number in sorted(chains, reverse=True):
+        free = [slot for slot, (begin, end) in enumerate(inserts[number].slots) if begin == end]
+        if len(free) < len(chains[number]):
+            raise FLError(f"insert {number} has only {len(free)} free effect slots, not {len(chains[number])}")
+        for slot, effect in sorted(zip(free, chains[number]), key=lambda pair: -pair[0]):
+            at = inserts[number].slots[slot][1]
+            result[at:at] = _effect(effect["plugin"], effect["state"], number, slot)
+            place = MASTER + (number << 6) + slot
+            wanted[SLOT_ON, place] = int(effect.get("on", True))
+            wanted[SLOT_MIX, place] = round(FADER_FULL * effect.get("mix", 1))
+    parts.rest = result
+    _set_controls(parts, wanted)
+
+
+def _loops(routes: list[set[int]], start: int) -> bool:
+    """Whether sound that leaves this mixer track comes back to it."""
+    seen, ahead = set(), [start]
+    while ahead:
+        for target in routes[ahead.pop()]:
+            if target == start:
+                return True
+            if target not in seen:
+                seen.add(target)
+                ahead.append(target)
+    return False
+
+
+def _set_up_inserts(parts: Parts, wanted: list[dict[str, Any]]) -> list[int]:
+    """Name, level, routes and effects of mixer tracks, beside what they have already. Returns their numbers."""
+    places = _inserts(parts.rest)
+    last = len(places) - 2
+    before = [{to for to, on in enumerate(parts.rest[place.routes][1]) if on} for place in places]
+    routes = [set(targets) for targets in before]
+    levels: dict[tuple[int, int], int] = {}
+    chains: dict[int, list[dict[str, Any]]] = {}
+    names: dict[int, str] = {}
+    for item in wanted:
+        optional = {"name", "volume_db", "pan", "effects", "sends", "to_master"}
+        _fields("an insert", item, {"insert"}, optional)
+        number = _whole("the insert", item["insert"], 0, last)
+        if number in chains:
+            raise FLError(f"insert {number} is given twice")
+        own, place = f"insert {number}", MASTER + (number << 6)
+        given = {key: value for key, value in item.items() if value is not None}
+        if number == 0 and {"sends", "to_master"} & set(given):
+            raise FLError("insert 0 is the master, which sends nowhere")
+        if "name" in given:
+            names[number] = str(given["name"])
+        if "volume_db" in given:
+            levels[VOLUME, place] = _fader_at(f"volume_db of {own}", given["volume_db"])
+        if "pan" in given:
+            levels[PAN, place] = round(PAN_FULL * _between(f"pan of {own}", given["pan"], -1, 1))
+        if "to_master" in given:
+            (routes[number].add if _flag(f"to_master of {own}", given["to_master"]) else routes[number].discard)(0)
+        sends = given.get("sends", {})
+        if not isinstance(sends, dict):
+            raise FLError(f'the sends of {own} look like {{"20": -12}}, the insert to send to and dB, not {sends!r}')
+        for target, db in sends.items():
+            to = _whole(f"the target of a send of {own}", int(target) if str(target).isdigit() else target, 1, last)
+            routes[number].add(to)
+            levels[SEND + to, place] = _fader_at(f"the send from {number} to {to}", db)
+        with _explained(f"effects of {own}"):
+            chains[number] = [_wanted_effect(own, effect, last) for effect in given.get("effects", [])]
+
+    listening = [(number, effect) for number, chain in chains.items() for effect in chain if effect["sidechain"]]
+    for number, effect in listening:
+        source = effect["sidechain"]
+        if number not in routes[source]:
+            # A send turned down all the way is heard by the effects only.
+            routes[source].add(number)
+            levels[SEND + number, MASTER + (source << 6)] = 0
+    for number in range(len(routes)):
+        if _loops(routes, number):
+            raise FLError(f"the sound of insert {number} would come back to it; change its sends")
+    _renumber_sidechains(parts, places, before, routes)
+    for number, effect in listening:
+        place = _senders(routes, number).index(effect["sidechain"]) + 1
+        effect["state"] = effects.with_sidechain(effect["plugin"], effect["state"], place)
+
+    for place, targets in zip(places, routes):
+        parts.rest[place.routes] = (ROUTES, bytes(int(to in targets) for to in range(max(targets, default=0) + 1)))
+    _set_controls(parts, levels)
+    with_effects(parts, chains)
+    for number, name in sorted(names.items(), reverse=True):
+        place = _inserts(parts.rest)[number]
+        if place.name is None:
+            parts.rest.insert(place.flags, (INSERT_NAME, _text(name)))
+        else:
+            parts.rest[place.name] = (INSERT_NAME, _text(name))
+    return list(chains)
+
+
+def _wanted_effect(own: str, effect: Any, last: int) -> dict[str, Any]:
+    _fields(f"an effect on {own}", effect, {"plugin"}, {"preset", "settings", "mix", "on", "sidechain"})
+    given = {key: value for key, value in effect.items() if value is not None}
+    name = effects.plugin(given.get("plugin"))
+    source = given.get("sidechain")
+    return {
+        "plugin": name,
+        "state": effects.state(name, given.get("settings"), given.get("preset")),
+        "mix": _between(f"the mix of {name}", given.get("mix", 1), 0, 1),
+        "on": _flag(f"on of {name}", given.get("on", True)),
+        "sidechain": None if source is None else _whole(f"the sidechain of {name}", source, 1, last),
+    }
+
+
+def _senders(routes: list[set[int]], number: int) -> list[int]:
+    return [i for i, targets in enumerate(routes) if number in targets]
+
+
+def _renumber_sidechains(
+    parts: Parts, places: list[Insert], before: list[set[int]], routes: list[set[int]]
+) -> None:
+    """Effects of the base go by the place of their sidechain among the senders, which new and lost ones shift."""
+    for number, place in enumerate(places):
+        old, new = _senders(before, number), _senders(routes, number)
+        for begin, end in place.slots if old != new else []:
+            if begin == end:
+                continue
+            at = next((i for i in range(begin, end) if parts.rest[i][0] == PLUGIN), None)
+            name, state = _words(parts.rest[begin][1]), parts.rest[at][1] if at else b""
+            heard = effects.sidechain(name, state)
+            if not heard or heard > len(old):
+                continue
+            if old[heard - 1] not in new:
+                raise FLError(f"{name} on insert {number} of the base listens to insert {old[heard - 1]}; let that send there")
+            parts.rest[at] = (PLUGIN, effects.with_sidechain(name, state, new.index(old[heard - 1]) + 1))
+
+
+def _fader_at(what: str, db: Any) -> int:
+    """Where a fader of the mixer stands; -inf and everything below -80 is all the way down."""
+    if isinstance(db, bool) or not isinstance(db, (int, float)) or not db <= 5.6:
+        raise FLError(f"{what} is a number of dB up to 5.6, not {db!r}")
+    return round(FADER_FULL * mix.knob(float(db))) if db > -80 else 0
+
+
+def _between(what: str, value: Any, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise FLError(f"{what} goes from {low} to {high}, not {value!r}")
+    return float(value)
+
+
+def _flag(what: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise FLError(f"{what} is true or false, not {value!r}")
+    return value
 
 
 def _set_tracks(rest: list[Event], names: dict[int, str], used: set[int]) -> list[Event]:
@@ -495,6 +703,7 @@ def write(
     tracks: dict[int, str] | None = None,
     master: dict[str, float] | None = None,
     base: Path | None = None,
+    inserts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Make a project of Serum channels. Each channel brings its sound as a Preset; bars count from 1.
 
@@ -529,8 +738,13 @@ def write(
         with _explained(f"automation {number}"):
             placed += _add_automation(number, parts, models, wanted, numbers, used, bar)
 
+    clippers = _master_effects(parts.rest).count(CLIPPER)
+    with _explained("inserts"):
+        touched = _set_up_inserts(parts, inserts) if inserts else []
     rest = parts.rest
     if master:
+        if _master_effects(rest).count(CLIPPER) > clippers:
+            raise FLError(f"the master gets a {CLIPPER} from inserts and from master; leave one of them out")
         _fields("master", master, set(), {"threshold", "output_db"})
         with _explained("master"):
             rest = _with_clipper(rest, float(master.get("threshold", 1)), float(master.get("output_db", 0)))
@@ -543,7 +757,7 @@ def write(
     changed = {START: lambda value: _with_controls(value, {TEMPO: round(tempo * 1000)}), SHOWN_GROUP: lambda _: _u32(-1)}
     parts.lead = [(kind, changed[kind](value) if kind in changed else value) for kind, value in parts.lead]
     parts.join(file).save(output)
-    return summary(output)
+    return summary(output, touched)
 
 
 def _rack_groups(parts: Parts) -> dict[bool, bytes]:
@@ -688,8 +902,18 @@ def _add_automation(
     return [(round((bars[0] - 1) * bar) + turn * length, index, length, track, None) for turn in range(times)]
 
 
-def summary(path: Path) -> dict[str, Any]:
-    """What a project file holds, read back from the disk."""
+def _insert_summary(rest: list[Event], number: int) -> dict[str, Any]:
+    place = _inserts(rest)[number]
+    return {
+        "insert": number,
+        "name": _words(rest[place.name][1]) if place.name is not None else None,
+        "slots": {slot: _words(rest[begin][1]) for slot, (begin, end) in enumerate(place.slots, 1) if begin < end},
+        "sends_to": [to for to, on in enumerate(rest[place.routes][1]) if on],
+    }
+
+
+def summary(path: Path, inserts: list[int] | None = None) -> dict[str, Any]:
+    """What a project file holds, read back from the disk, and some of its mixer tracks if asked for."""
     file = File.load(path)
     parts = Parts.of(file)
     (ppq,) = struct.unpack_from("<H", file.header, 4)
@@ -707,7 +931,7 @@ def summary(path: Path) -> dict[str, Any]:
         "notes": notes,
         "clips": len(ends),
         "bars": round(max(ends, default=0) / ppq / BEATS, 2),
-    }
+    } | ({"inserts": [_insert_summary(parts.rest, number) for number in inserts]} if inserts else {})
 
 
 def _level(block: list[Event]) -> int:

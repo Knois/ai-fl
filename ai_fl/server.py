@@ -17,7 +17,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import audio, compare, mix, music
-from .fl import bridge, flp
+from .fl import bridge, effects, flp
 from .fl.bridge import FLError
 from .fl.notes import pitch
 from .fl.render import OUTPUT, render, stems
@@ -30,7 +30,8 @@ INSTRUCTIONS = """serum_* tools create Serum 2 presets as files. The user loads 
 browser (User > AI). Read one or two factory presets of the same kind first: they show realistic values.
 fl_* tools read and change the project open in FL Studio. Start with fl_status. They cannot load presets
 or samples, place Playlist clips or save the project: ask the user to do that, or make a new project file
-with fl_write_project, which takes Serum sounds, notes, clips and automation, but no samples.
+with fl_write_project, which takes Serum sounds, notes, clips, automation and a mixer with effects, but no
+samples. fl_effects lists FL's own effects and their knobs; docs/mixing.md and docs/fl-effects.md tell how to use them.
 To rebuild a recording: audio_compare and audio_compare_sound tell how ours differs, serum_fit turns knobs
 until Serum sounds like an example, fl_render_stems and audio_balance find the levels and the master.
 serum_render plays and compares sound variants without FL; fl_render_project turns a saved project into a
@@ -270,10 +271,39 @@ def fl_mixer_track(
     volume_db: float | None = None,
     pan: Annotated[float | None, Field(description="-1 left .. 1 right")] = None,
     mute: bool | None = None,
-    sends: Annotated[dict[int, bool] | None, Field(description="Routes to turn on or off, e.g. {10: true}")] = None,
+    sends: Annotated[
+        dict[int, bool | float] | None,
+        Field(description="Routes to other tracks: true or false, or their level in dB, e.g. {0: true, 20: -12}"),
+    ] = None,
 ) -> dict[str, Any]:
-    """Change a mixer track. With only a track given, just shows it."""
+    """Change a mixer track. With only a track given, just shows it and where it sends to."""
     return _fl(lambda: _studio.set_mixer_track(track, name, volume_db, pan, mute, sends))
+
+
+@mcp.tool(annotations=CHANGES_PROJECT)
+def fl_effect_slot(
+    track: Annotated[int, Field(ge=0, description="Mixer track; 0 is the master")],
+    slot: Annotated[int, Field(ge=1, description="1 is the top one")],
+    on: Annotated[bool | None, Field(description="False bypasses the effect, e.g. to compare with and without")] = None,
+    mix: Annotated[float | None, Field(ge=0, le=1, description="How much of the effect is heard; 1 is all")] = None,
+) -> dict[str, Any]:
+    """Switch an effect of the open project on or off, or blend it with the dry sound. Its knobs stay."""
+    return _fl(lambda: _studio.effect_slot(track, slot, on, mix))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def fl_effects(
+    name: Annotated[str | None, Field(description="Effect to look at; all are listed if omitted")] = None,
+    query: Annotated[str, Field(description="Words a knob's name must contain")] = "",
+) -> dict[str, Any]:
+    """FL's own effects as fl_write_project puts them on inserts: their knobs, what each shows, their presets.
+
+    FL is not needed. The texts also suit fl_set_plugin_parameters. docs/fl-effects.md tells what to take for what.
+    """
+    try:
+        return effects.describe(name, query) if name else {"effects": effects.names()}
+    except FLError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -485,10 +515,12 @@ def fl_undo() -> dict[str, Any]:
     return _fl(_studio.undo)
 
 
-MEASURES = """loudness_lufs is the perceived level. Band db values are relative to the whole
-sound, so they compare tone regardless of level; correlation is 1 for mono, 0 for wide, negative when the
-band cancels out in mono. attack_ms runs to within 3 dB of the loudest moment, so it reads far too long for
-detuned sounds that beat. partials are the strongest peaks. over_time follows level and brightness."""
+MEASURES = """loudness_lufs is the perceived level, loudest_30s that of the loudest passage of a longer file, which
+is what loud masters are compared by. true_peak_dbtp is the peak between samples, which a limiter's ceiling has to
+keep low. Band db values are relative to the whole sound, so they compare tone regardless of level; correlation is 1
+for mono, 0 for wide, negative when the band cancels out in mono. attack_ms runs to within 3 dB of the loudest moment,
+so it reads far too long for detuned sounds that beat. partials are the strongest peaks. over_time follows level and
+brightness."""
 
 
 @mcp.tool(
@@ -590,6 +622,16 @@ def fl_write_project(
             "but not its patterns and clips. A cleaned copy of the user's template if omitted"
         ),
     ] = None,
+    inserts: Annotated[
+        list[dict[str, Any]] | None,
+        Field(
+            description="Mixer tracks to set up, each: insert (0 is the master), name, volume_db, pan -1..1, effects in "
+            'their order, sends as {other insert: dB} such as {"20": -12} to one with a reverb, to_master (true). An '
+            'effect: plugin (as in fl_effects), preset, settings like {"Ceiling": "-1 dB"} or a knob position 0..1, mix '
+            "0..1 (1), on, sidechain (the insert a Fruity Limiter or Fruity Compressor listens to). They take the first "
+            "free slots; on inserts 2-4 and 6-10 of the built-in base that is before the ducking"
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     """Make a new FL Studio project file with Serum sounds, notes, Playlist clips and automation in place.
 
@@ -609,7 +651,7 @@ def fl_write_project(
             except PresetError as exc:
                 raise FLError(f"channel {name or number!r}: {exc}") from exc
         return flp.write(
-            Path(output), tempo, made, patterns, clips, automation, tracks, master, Path(base) if base else None
+            Path(output), tempo, made, patterns, clips, automation, tracks, master, Path(base) if base else None, inserts
         )
 
     return _fl(run)

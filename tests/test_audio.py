@@ -67,6 +67,34 @@ def test_pauses_do_not_lower_the_loudness():
     assert audio.loudness(with_pause[:, None], RATE) == pytest.approx(alone, abs=0.2)
 
 
+def test_the_loudest_passage(measure):
+    # 6 dB apart: 10 dB and more below the mean, the gate of BS.1770 would drop the quiet parts.
+    quiet, loud = sine(997, 40.0, 0.25), sine(997, 35.0, 0.5)
+    result = measure(np.concatenate([quiet, loud, quiet]), start=10)
+    # A mono sine at full scale has -3.01 LUFS.
+    assert result["loudest_30s"]["lufs"] == pytest.approx(-9.0, abs=0.1)
+    assert 40 <= result["loudest_30s"]["at"] <= 45.1
+    assert result["loudness_lufs"] < -9.5
+    assert audio.difference(result, measure(loud))["loudest_30s_lufs"] == 0
+    assert "loudest_30s" not in measure(loud[: 20 * RATE])
+
+
+@pytest.mark.parametrize("rate", [44100, 48000])
+# How far the samples of a tone at a quarter of the rate are off its crests, in degrees, and what they reach at most.
+@pytest.mark.parametrize(("off", "seen"), [(45, -9.0), (22.5, -6.7)])
+def test_peaks_between_the_samples(measure, rate, off, seen):
+    hidden = 0.5 * np.cos(np.pi / 2 * np.arange(rate) - np.radians(off))
+    result = measure(hidden, rate)
+    assert result["peak_dbfs"] == pytest.approx(seen, abs=0.06)
+    assert result["true_peak_dbtp"] == pytest.approx(-6.0, abs=0.11)
+
+
+def test_an_excerpt_does_not_begin_with_a_jump(measure):
+    cut = 0.5 * np.cos(2 * np.pi * 100 * np.arange(RATE) / RATE)
+    result = measure(cut)
+    assert result["true_peak_dbtp"] == result["peak_dbfs"]
+
+
 def test_tone(measure):
     result = measure(sine(440, level=0.5) + sine(1320, level=0.05))
     # The third harmonic is at its minimum where the tone peaks: 0.5 - 0.05.

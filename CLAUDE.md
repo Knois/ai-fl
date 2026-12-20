@@ -8,6 +8,8 @@ Read before touching the area, since most of it was found by experiment and is d
 
 - `docs/fl-studio.md` — the bridge into FL, what its API refuses, undo, focus, recording, rendering, writing a `.flp`.
 - `docs/serum.md` — preset format, plugin state, rendering Serum without FL, sound design facts.
+- `docs/mixing.md` — mixing, mastering, sound design: what to do to a sound, in which order, how loud.
+- `docs/fl-effects.md` — FL's effects and the mixer: which one for what, knobs, what was measured, a mix to start from.
 - `docs/recreating-a-track.md` — rebuilding a recording or matching one sound: order of work, what to measure.
 
 ## How it works
@@ -39,6 +41,9 @@ Claude calls a tool of `server.py`, which takes one of these ways:
 | `ai_fl/fl/notes.py` | Piano roll notes, through a generated piano roll script |
 | `ai_fl/fl/desktop.py` | Accessibility: the Add menu, focus, closing a dialog, the note shortcut |
 | `ai_fl/fl/flp.py` | Project files: reads, writes new ones from `base.flp`, leaves one channel on |
+| `ai_fl/fl/effects.py` | States of FL's own effects for project files, from `effects.json` |
+| `ai_fl/fl/knobs.py` | What a knob shows ↔ where it stands |
+| `ai_fl/fl/learn.py` | Makes `effects.json` by turning every knob in an FL of its own |
 | `ai_fl/fl/render.py` | Saved project → WAV with FL's command line, whole or channel by channel |
 | `ai_fl/audio.py` | Loudness, spectrum, stereo, shape over time |
 | `ai_fl/compare.py` | A recording against ours: sections, single sounds, spectrogram pair |
@@ -54,6 +59,7 @@ really behaves before relying on it: each surprise in `docs/fl-studio.md` was fi
 - `.venv/bin/python -m pytest -q` — all tests, about 75 s, no FL or Serum needed. `test_serum*.py` and `test_flp.py`
   need Serum's factory presets on disk. There is no linter or type checker.
 - `.venv/bin/ai-fl` — the server (stdio). `.venv/bin/ai-fl install` — copy the controller script into FL.
+- `.venv/bin/python -m ai_fl.fl.learn` — `effects.json` anew after an FL update, about 14 min, FL closed before.
 - `claude mcp get ai-fl` — its registration: local scope, this project only.
 
 From scratch: `python3.13 -m venv .venv`, `.venv/bin/pip install -e '.[dev]'`, `.venv/bin/ai-fl install`,
@@ -81,8 +87,8 @@ The open project is the user's work, saved or not.
 - Compare `fl_status` and `fl_playlist` before and after; undo every step, including after a failed one.
 - Use a mixer track, pattern or Playlist track that is empty, and delete test WAVs from `Audio/Rendered/ai-fl`.
 - A test that steals the focus, plays sound or opens a dialog disturbs whoever sits there: say so first.
-- Rendering a project starts a second FL for seconds to minutes. Never close an FL process that `fl/render.py` did
-  not start.
+- Rendering a project starts a second FL for seconds to minutes. Never close an FL process that `fl/render.py`
+  or `fl/learn.py` did not start.
 
 ## Making a sound
 
