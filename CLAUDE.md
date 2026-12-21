@@ -1,5 +1,9 @@
 # ai-fl
 
+**Track recreation requires synthesis.** Follow [AGENTS.md](AGENTS.md). The source is for measurement
+and comparison only. Never take samples, loops, drum hits, stems or wavetable audio from the original.
+Synthesize every part, sequence it in MIDI and render the saved project.
+
 A local MCP server that lets Claude design Serum 2 sounds and work in the open FL Studio project on this
 Mac. The goal is that Claude tries, hears (by measuring) and compares sounds itself, and the user judges
 the result by ear instead of acting as Claude's hands.

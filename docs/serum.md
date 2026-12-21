@@ -1,5 +1,10 @@
 # Serum 2
 
+For [track recreation](recreating-a-track.md#synthesize-every-part), synthesize every voice, including
+drums and effects. Never extract samples from the original. Use generated noise and synth oscillators.
+The sample import features below are for other tasks. Never feed reference audio to `wavetable_from`,
+a sample player, the noise oscillator or an impulse response.
+
 Xfer documents neither the preset format nor the plugin state. The factory presets on disk are the reference:
 `catalog.py` learns parameters, ranges, options, modulation targets, wavetables and the blank preset from them, so
 nothing is listed by hand and a Serum update is picked up by itself.
@@ -20,9 +25,9 @@ passing, it is the only proof that the writer is right.
 Not supported in a description: sample, granular, spectral and multisample oscillators, arpeggiator and clips,
 drawn LFO shapes, LFO sync other than `LFO_SYNC`.
 
-A wavetable can also be stored inside the preset: `embeddedWTData` in place of the path and its file data.
-`wavetable_from` (`serum/tables.py`) makes one from a recorded note. Played by Serum with an envelope on `table_pos`,
-its partials followed those of the recording to within 1 to 3 dB over the whole note. 64 frames make a preset of 540 KB.
+A preset can store a wavetable in `embeddedWTData`. For track recreation, generate the cycles with
+[oscillator formulas](#matching-motion-in-a-recording). Keep the generator so the table can be
+rebuilt without any recording. The recorded-note import in `serum/tables.py` is for other tasks.
 
 ## Plugin state
 
@@ -59,13 +64,13 @@ Measured while recreating a track (`recreating-a-track.md`):
 - `detune` is the distance of the outer voices, whatever their number: 0.1 = ±11 cents, 0.2 = ±27, 0.37 = ±58.
   `detune_wid` is the level of the outer voices against the inner ones, not a width.
 - Unison voices sit hard left and right by default. `unison_stereo` 0 puts them in the middle, below 0 mirrors them.
-- Noise is mono: the default is the sample `Organics/AC hum1.wav`, and the generated kinds (`noise_type`), which silence
-  a sample, are mono too. `hyperd` left the first 60 ms of a snare nearly so. Wide from the start: a stereo `sample`.
-  `Organics/CymMicBleed.wav` has equal mid and side and a fairly even 0.7-5.6 kHz, but is quiet. Samples are WAV, FLAC
-  or AIFF, and some factory presets use one from outside the noise folder (`../`).
+- The default noise source uses the sample `Organics/AC hum1.wav`. Select a generated `noise_type`
+  such as `White` explicitly. For a wide snare attack, try two panned oscillators with independent
+  random harmonic phases. Check width in the first 60 ms, where a delayed effect may have little impact.
 - The sub oscillator restarts its phase on every note. In fast repeated notes its tone then locks to multiples of the
   note rate, 20 to 50 cents flat at 107 BPM eighths. `contiguous_phase: true` on `sub` cures it.
-- Velocity does not change the level until a mod routes it to the oscillators' `volume`.
+- To make velocity control level, route it to oscillator `volume` or to `level_out` on a final `utils`.
+  Check the response through the full patch, including distortion.
 - `volume` is linear, but a mod that raises it from 0 acts squared: amount 60 is 9 dB below 100, not 4. So does its
   source: a velocity or macro at 0.8 is 3.8 dB down, at 0.7 6.2, at 0.5 12, at 0.35 18, at 0.2 28.
 - Gain: `utils` `level_out` 0.5 = 0 dB, 0.6 = +3.2, 0.8 = +8.2, 1.0 = +12, and several `utils` add up; `master_volume`
@@ -77,10 +82,6 @@ Measured while recreating a track (`recreating-a-track.md`):
 
 Measured on a second track, the 120 BPM excerpt of `recreating-a-track.md`:
 
-- Any WAV under `Samples/Factory Non-Tonal/Noises/`, a folder in `User/` included, is a `sample` for the noise
-  oscillator. With `one_shot` 1, `pitch_track` 0, `initial_phase` 0 and `random_phase` 0 it plays from its start at
-  its own speed on every key: a kick cut from a recording came back with a correlation of 0.9998, 4 samples late and
-  9.0 dB down at `volume` 1, which `volume_db` 9 on the channel made up to 0.1 dB. The preset holds only the path.
 - A gain that does not act squared: `level_out` of a `utils` at the end with a macro on it. Amount -15 is 2.8 dB down
   at 0.5 and 6.2 at 1: a duck of its own for a sound that the project's chain would duck too deeply (`fl-studio.md`).
 - `eq` with `freq2` and `gain2` alone is a high shelf: +6 at 2000 Hz gave +2.2 dB in 1.3-2.6 kHz, +5.5 in 2.6-5.1 and
@@ -94,9 +95,8 @@ Measured on a second track, the 120 BPM excerpt of `recreating-a-track.md`:
 
 ## Matching motion in a recording
 
-`wavetable_from` averages power over the channels and repeats, then builds one waveform per frame. It captures
-the changing strength of the partials. If the patch still sounds different, check what changes between the
-left and right channels and from one repetition to the next.
+Measure how the strengths and pitches of the partials change between the left and right channels
+and from one repetition to the next. Build the movement with detuning, modulation and panning.
 
 For a pulsing bass, first align the kicks and check the low partials between hits. In one 120 BPM passage the
 fundamental, octave and twelfth moved independently. We used three oscillators with continuous phase and one
@@ -109,15 +109,40 @@ the render near each partial, unwrap it across neighbouring windows and smooth t
 masked partials. Check that repeated renders give stable phase first. Even a small timing offset looks like
 a phase change, and a fast sweep through the table changes pitch.
 
+### Stereo position and width
+
+On the [98 BPM pickup](recreating-a-track.md#when-a-short-fill-still-sounds-wrong), two trial WAVs
+had almost the same left/right band error (3.51 and 3.55 dB). Yet in the 275–785 Hz band the mid
+stood 6.2 dB above the side in the first and 2.4 dB in the second. The recording measured 2.7 dB.
+We kept the second. Use `compare.mid_side()` and compare power in the same band over the same notes.
+
+- **Generate the noise on each side.** For the clicks and wash, choose a low root frequency `f0`.
+  At harmonic `k`, sum a few broad resonances of the form
+  `gain * exp(-0.5 * (log2(k * f0 / centre_Hz) / width_octaves)**2)`. Roll off the top end below
+  Nyquist. Assign independent random phases with fixed seeds per side and use a 2048-point inverse
+  real FFT to make each cycle. Scan several such frames with an envelope to break up the repetition.
+  Check the intended MIDI key, since transposing the note moves all the resonances.
+- **Calibrate the pan control.** On one noise patch, opposing volume mods left the right channel
+  7 dB louder at the centre setting. We panned two independently generated oscillators to −50 and
+  +50, set the first `utils` effect's `balance` to −100 and routed a macro to `fx1.balance` at amount
+  100. Render a note at the centre and at several positions on either side. Check the channel
+  difference and total RMS. Compensate level changes with velocity or a separate level macro.
+- **Set the phase of pitched voices.** For a short tone, use two oscillators at the same pitch with
+  fixed starting phases. For each table frame choose a phase separation `d` in radians and generate
+  the fundamentals as `sin(theta + d/2)` and `sin(theta - d/2)`. In the pickup we scanned 23 frames
+  with the position macro. Separation was small at the centre and larger towards the edges.
+  Check the mono sum, especially when the two channels are near equal in level.
+- **Follow long decays by voice.** The final chord needed independent pitch, level and stereo
+  movement for each sustained tone. We swept the paired tables slowly with an envelope and used
+  separate macros for fine pitch, level and left/right balance. Check which voice dominates late
+  in the decay and whether its position changes as the other notes fade.
+
 ### Tables of short, low notes
 
-A bass at 49 Hz in sixteenths of 125 ms, measured on the mix after the kick was
-[taken out of it](recreating-a-track.md#taking-repeating-sounds-out-of-the-mix), needed three things that
-`wavetable_from` does not do. The frames were built by a script and given as `embeddedWTData`, frames × 2048 values.
+For short, low notes use narrow time windows on the upper partials and longer windows on the
+fundamental. Compare the resulting levels to the synth. Generate each table frame by summing
+sine oscillators with chosen harmonic weights and phases, 2048 values per cycle.
 
-- Shorter windows upwards. Those of `wavetable_from`, 2 and 3 periods, are 41 and 61 ms here. Above the 16th partial
-  one period up to the 40th, 0.4 up to the 90th and 0.2 beyond, kept inside the note and divided by the noise
-  bandwidth of the window where it spans several partials, followed a partial that falls 50 dB in 50 ms.
 - A correction against Serum's own playing of the table, per time window and band: the mean error where the note
   is heard went from 1.3 to 0.46 dB in three passes.
 - Other phases. A saw's phases put all partials in step, one spike a period: the stem peaked at +13 dBFS where the
@@ -127,10 +152,8 @@ A bass at 49 Hz in sixteenths of 125 ms, measured on the mix after the kick was
 
 ### Stereo multisamples
 
-For keys whose stereo image evolves differently, try resynthesizing several pitches. Pick exposed notes.
-Isolate a narrow band around each harmonic in mid and side, retaining the complex envelope so the beating
-survives. Set each partial's level and decay, sum the partials, convert back to left and right and fade the
-ends. Check each note alone for neighbouring instruments leaking through. Play the phrases from MIDI.
+This section documents the file format for separate sample library work. Do not use multisamples
+for track recreation. To vary stereo motion by key, use key tracking, unison and separate synth patches.
 
 The following is a low-level preset edit tested with Serum 2.0.23. The sound description accepted by
 `serum_create_preset` has no multisample field.

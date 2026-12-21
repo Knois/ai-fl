@@ -1,16 +1,29 @@
 # Recreating a track
 
+## Synthesize every part
+
+Use the recording strictly as a reference for analysis and comparison. An exact match still requires
+synthesizing the instruments. This includes kicks, snares, cymbals, transitions, ambience and tails.
+
+Never cut samples from the original or play back audio derived from it. This applies to separate stems,
+filtered bands, averaged hits, loops, residuals, noise oscillator samples, SFZ banks, impulse responses
+and audio embedded in presets. Do not use `wavetable_from` on the reference. A MIDI note that triggers a
+recorded slice still plays a sample. High waveform correlation cannot establish that a sound was synthesized.
+
+Use pitch and rhythm measurements to write MIDI. Fit oscillators, generated noise, envelopes, filters,
+effects and automation to the measured timbre and dynamics. Generate any custom tables from oscillator
+formulas and document their origin. Render the saved project without mixing in the reference.
+
 Method for rebuilding a recording in FL with Serum sounds. It comes from one synthwave track (107 BPM, 118 bars,
 12 parts): the user called the first version "similar, but not the same sounds" and the second one better. What
 differed between the two is the reason for most of this page. The tools came out of that work. A second track, a
 146-second excerpt at 120 BPM, added the sections on wrong notes and on synths that still sound different: after two
 revisions the user still heard different synths and suspected wrong notes near the end, and heard the third, made
-with the techniques in `serum.md`, as closer. A parallel attempt at that excerpt took the drums
-[out of the recording itself](#taking-repeating-sounds-out-of-the-mix): the user called its first version "not alike
-at all", its second "a bit better", and the other attempt the better one. A third track, a 47-second drop at 98 BPM
+with the techniques in `serum.md`, as closer. A third track, a 47-second drop at 98 BPM
 with a growl bass, added [timbre that changes every few sixteenths](#when-the-timbre-changes-every-few-sixteenths): a
 draft was "far from the original" and the version after it, at a mean band error of 2.0 dB, "not alike at all"; rebuilt
-cell by cell, "the bass is more or less similar".
+cell by cell, "the bass is more or less similar". The user judged a later version very close after work on
+the [pickup and fills](#when-a-short-fill-still-sounds-wrong).
 
 ## The lesson: averages do not hear what the user hears
 
@@ -38,7 +51,7 @@ into stereo (the two sections on wrong notes and different synths below).
    latter. Everything after this is cut by bar numbers.
 2. **Map.** Which part plays in which bars, and where each one is alone or nearly so.
 3. **Notes** of every part, including pickups, fills and the last repeat. Check the written lengths at pattern edges.
-4. **Sounds**, one at a time: `serum_fit` for the numbers, `audio_compare_sound` for the checks below.
+4. **Synthesis.** Design each voice from scratch. Use `serum_fit` to tune parameters and `audio_compare_sound` to check it.
 5. **Project** with `fl_write_project`, without a master.
 6. **Master and balance** together: `fl_render_stems`, `audio_balance`, then write the project with both.
 7. `fl_render_project`, then `audio_compare` with a picture of every section. Recheck each changed part in the mix.
@@ -125,6 +138,48 @@ bands per 1/32 cell, bar by bar, against the original.
   as further off. A group read as the snare's tail was a hit in another bar. The snare's reverb and 0.77 s noise decay
   filled 250-500 Hz after every hit, where the recording is silent below 4 kHz after about 115 ms.
 
+## When a short fill still sounds wrong
+
+Start a little before the time the listener gives. In the 98 BPM excerpt, the fill at 0:16 had three
+lead-in accents from 15.57 s, panned right, left, left. The phrase at 0:19 began at 18.48 s.
+Keep the parts that already work fixed.
+We checked the bass presets, MIDI and sub automation against the previous project and compared the
+rendered ending again after changing the fills.
+
+1. **Find the same gesture elsewhere.** The first downbeat was 210 ticks into the excerpt at 96 PPQ
+   (1.339 s). The pickup matched the end of a phrase eight bars later. Align the two by their attacks
+   and compare pitch, note lengths and left/right levels. Here the pan directions reversed. The excerpt
+   starts partway through the first note, so start its bend and level at the corresponding point.
+2. **Measure the gaps.** A wide wash and a quiet tone near 300 Hz continued between the opening notes.
+   The later phrase had deep gaps. Give the wash its own synth and envelope. Lengthening the notes to
+   fill those gaps would also blur the attacks. Give the moving upper resonances their own bends and
+   gates where they separate from the main pitch.
+3. **Zoom in on repeated attacks.** At 16.03 s, seven apparent tom hits resolved into two alternating
+   sounds. One struck about 62, 241, 422 and 606 ms after the downbeat. The other struck at 123,
+   306 and 488 ms. Compare the high bands in 4–8 ms windows per channel. A faint click can precede
+   the main hit on the opposite side. Use longer windows for the ringing pitch. One tick here is
+   6.38 ms, so use the synth envelopes for finer changes and check the actual render.
+4. **Check position and width separately.** Swapping left and right leaves mid and side power unchanged.
+   Check left minus right in dB on each attack, then compare mid and side in the register of the voice.
+   See [controlling stereo position and width in Serum](serum.md#stereo-position-and-width).
+
+For this excerpt we compared each decoded MP3 with the recording in the same short passages.
+The last row checks a part we wanted to preserve.
+
+| Time in excerpt | Passage | v3 mean error | v4 mean error |
+| --- | --- | ---: | ---: |
+| 0.00–1.34 s | Opening pickup | 4.81 dB | 3.54 dB |
+| 15.57–15.96 s | Three accents | 6.65 dB | 4.40 dB |
+| 16.03–16.65 s | Alternating hits | 5.50 dB | 4.73 dB |
+| 18.48–20.93 s | Return of the phrase | 5.63 dB | 4.39 dB |
+| 40.52–46.95 s | Final chord | 2.96 dB | 2.96 dB |
+
+These figures use separate left and right channels, 27 logarithmic bands from 120 Hz to 16.5 kHz,
+and consecutive Hann windows of 1/64 note (38.3 ms). Clip both levels to −55…0 dBFS and average
+the absolute differences with weight `clip((reference_dBFS + 55) / 25, 0, 1)`. This gives little weight
+to quiet tails and none to silent reference bands. Check gaps and cutoffs separately. Only compare
+scores computed with the same windows, bands and weighting.
+
 ## What to measure against
 
 - The mix itself, in bars where the part is nearly alone, is the best reference. Separated stems (Demucs, in an
@@ -137,32 +192,18 @@ bands per 1/32 cell, bar by bar, against the original.
 - Measure how much the original differs from itself from bar to bar. For the pulse that was 2.4 dB on a scale where our
   best fit had 3.2: closer than that there is nothing left to fit.
 
-## Taking repeating sounds out of the mix
+## Measuring repeated hits
 
-A drum that is one sample on an exact grid can be lifted out of the mix, and the rest read without it. Tried on the
-120 BPM excerpt with scripts of the session; none of it is a tool yet.
+Compare onsets on the grid to find repeated kicks, claps and fills. Measure frequency peaks, attack
+duration, decay and mid/side levels over several hits. Keep the measurements for programming the synth.
+Avoid mistaking a periodic bass partial for the drum tail. Compare bars with different bass notes.
 
-- **Test before trusting it.** Cut every beat at the same sample of the grid and correlate the first 110 ms, before
-  the next note begins. The kick gave 0.90-0.97 at lag 0 over 16 beats, and two means, of those and of 22 later ones,
-  agreed to 0.92-0.99 in every band. Above 6 kHz the hats came back 0.6-0.7 from bar to bar and 0.0 from beat to
-  beat: a loop of one bar.
-- **The mean of the cuts** keeps what repeats; the rest sinks by 10 log N. The clap is the mean of its beats less the
-  kick; its two halves agreed to 0.93-1.00 over the first 125 ms and to 0.07-0.41 after 250 ms.
-- **A bass with free phase is not "the rest".** At 55 Hz it turns 27.5 times in a beat, so it is back in phase on
-  every second beat and its even partials survive any mean: alternate beats correlated 0.7, neighbours 0.04. Take the
-  two halves from bars with different bass notes and keep, bin by bin, only what both hold. Of the kick after the
-  first bass note only the tail below 80 Hz was kept.
-- **Play it from Serum's noise oscillator** (`serum.md`): the cut came back with a correlation of 0.9998.
-- **Read the rest again without it.** Under every kick the bass had a note that the version before lacked: four
-  sixteenths, not three. Its duck was 15 dB on the first sixteenth and 4.5 on the second, where 4-5 dB had been read
-  through the kick.
-- **Project every beat onto each cut** for the map: kick on every beat of 47 bars and the first of the next, clap from
-  the fifth bar and gone from three bars near the end but for one hit, hat loop two bars later than the hats were
-  heard. Two kick fills of the version before were not there.
-- **Level above 6 kHz per sixteenth, bar by bar,** gives more of it at a glance: the tail of every clap, and a "sweep"
-  that was a cymbal on the last eighth of a phrase, ringing through the next bar; four of them correlated 0.43-0.52.
-- It does not reach a synth with free phase, nor what happens once. The cuts are the recording's own audio: for a
-  study, not for publishing.
+- For a kick, track the pitch drop and amplitude separately. Start with a sine oscillator, a pitch envelope
+  and a short burst of generated noise. Adjust the click on a second envelope.
+- For a snare, fit the body resonance and decay, then add filtered, generated noise. Measure how the stereo
+  width changes after the onset. Check that the tail leaves space for the next note.
+- For hats, sweeps and fills, measure the high bands by sixteenth. Use velocities, gates and filter automation
+  to reproduce changes in the noise spectrum.
 
 ## Fitting a sound
 
@@ -170,10 +211,9 @@ A drum that is one sample on an exact grid can be lifted out of the mix, and the
 - Few parameters in sensible ranges. `serum_fit` found four hidden settings of a test sound to within 10 %, and for the
   real snare it agreed with an earlier fit made for that sound alone.
 - Give it the frequencies where nothing else plays. A kick under the snare led it far astray until `hz` began at 500.
-- And the bars. A cymbal on the last eighth of the phrase went into a wavetable of the bass as a bright floor, 5 to
-  20 dB over the recording above 4 kHz late in the note. Leaving that bar out cured it.
-- If a parameter ends at the edge of its range, or the error stops far above the original's own variation, the source is
-  wrong. No filter setting made mono noise wide; another noise sample did at once.
+- Choose exposed bars. A cymbal over a bass note can bias a high-frequency measurement by 5 to 20 dB.
+- If a fit reaches its bounds, revisit the synthesis model. For stereo noise, try independent generated
+  voices panned apart and check the width during the first 20 ms.
 - Play the part's real notes with their real lengths. Faults of repeated notes do not show on one held note.
 
 ## Master and balance
@@ -190,17 +230,24 @@ A drum that is one sample on an exact grid can be lifted out of the mix, and the
   21 dB more of a pad swell whose filter stood too low: raised by 18 and opened, the swell was 9 dB over by its own
   note. It asked 12 dB less of a bell where the band of those bars said 4-6. A table of level per bar and band, or
   per note, was right each time.
-- Sounds cut out of the master are mastered already. `audio_balance` put such a kick 2.8 dB down behind a clipper at
-  0.3, and the bars of kick and bass alone stayed 4-6 dB short above 1.3 kHz. At their own level, with the clipper at
-  0.9, level and bands of those bars were within 1.1 dB.
 
 ## Handing over
 
 - Keep the previous project, render and assets together for comparison. If the requested filenames stay the same,
   verify the backup before replacing them. Give new external assets distinct names so earlier projects still play.
-- FL stores the Serum state. [Sample-based presets](serum.md#stereo-multisamples) also need their external files.
-  Reload the saved presets in a temporary project and sequence a note per key zone, with gaps for releases.
-  Check for silence, wrong pitch and missing zones. Then render the actual arrangement with automation and effects.
+- Inspect the Playlist and Channel Rack for audio clips and loaded samplers. Inspect the saved Serum files
+  **and** each wrapper's processor state in the FLP. Check all oscillators, the noise source and any IR.
+  Reject sample and multisample engines, external sample paths, embedded SFZ and recorded audio. Check
+  the generator of each embedded wavetable. Absence of an external path alone proves little.
+- For custom banks, keep the oscillator formulas, random seeds and a verification script with the presets.
+  Rebuild in an empty directory without audio inputs using the same Serum catalog. Compare the rebuilt
+  preset files byte for byte, then compare each oscillator's `embeddedWTData` with the corresponding
+  [FLP processor state](fl-studio.md#writing-a-project-file) (event 213, chunk 53). The 98 BPM project passed
+  both checks for 83 presets and 176 oscillator tables. Review the formulas as well, since a generator
+  could reproduce stored audio just as reliably.
+- Reload the saved patches, test representative notes and render the actual MIDI arrangement with automation
+  and effects. Start with just the FLP in its render directory. Check absolute paths and plugin library
+  references too, since they can still resolve elsewhere on the machine. Make the MP3 from this render.
 - Decode the delivery file. Check the first and last beats, frame count, level and peaks. The 146-second excerpt
   had 6,438,600 valid frames at 44.1 kHz. MP3 padding inflated the displayed duration, and encoding pushed some
   peaks above full scale. A little headroom around the affected peaks preserved the level elsewhere. Encode again

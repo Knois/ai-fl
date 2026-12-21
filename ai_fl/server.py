@@ -32,7 +32,10 @@ fl_* tools read and change the project open in FL Studio. Start with fl_status. 
 or samples, place Playlist clips or save the project: ask the user to do that, or make a new project file
 with fl_write_project, which takes Serum sounds, notes, clips, automation and a mixer with effects, but no
 samples. fl_effects lists FL's own effects and their knobs; docs/mixing.md and docs/fl-effects.md tell how to use them.
-To rebuild a recording: audio_compare and audio_compare_sound tell how ours differs, serum_fit turns knobs
+When recreating a track, synthesize every instrument including drums and effects. Use the original only
+for measurement and comparison. Never reuse its audio in clips, samples, noise oscillators, wavetables
+or the rendered mix. Sequence MIDI and automation and render the saved project.
+audio_compare and audio_compare_sound tell how ours differs, serum_fit turns knobs
 until Serum sounds like an example, fl_render_stems and audio_balance find the levels and the master.
 serum_render plays and compares sound variants without FL; fl_render_project turns a saved project into a
 WAV and measures it; audio_analyze measures any audio files. Measurements show level, tone and width, not
@@ -51,8 +54,9 @@ Modules: osc_a osc_b osc_c noise sub, filter1-2, env1-4 (env1 is the amp), lfo1-
 global, voice. Only osc_a feeds the filters by default: give every other source a
 route (filter1, filter2, both, bypass). Effects run in list order and are modulated as fx1.wet.
 A mod may also have "via" (a second source that scales it).
-The noise is mono unless it plays a stereo sample: "noise": {"sample": "Organics/CymMicBleed.wav"}.
-A wavetable made from a recorded note: "osc_a": {"wavetable_from": {"file": "/full/path.wav", "pitch": 41,
+Use generated noise for track recreation, e.g. "noise": {"noise_type": "White"}.
+For separate sample design tasks only, never from a reference track, a recorded note can supply a
+wavetable via "osc_a": {"wavetable_from": {"file": "/full/path.wav", "pitch": 41,
 "starts": [0.19, 0.47], "seconds": 0.27}}; starts are repeats of that note in seconds of the file. Its frames
 follow the note in time: move table_pos over them with an envelope (attack = seconds, curve1 50, sustain 1) and
 a mod to osc_a.table_pos with amount 100."""
