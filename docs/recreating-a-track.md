@@ -7,7 +7,10 @@ differed between the two is the reason for most of this page. The tools came out
 revisions the user still heard different synths and suspected wrong notes near the end, and heard the third, made
 with the techniques in `serum.md`, as closer. A parallel attempt at that excerpt took the drums
 [out of the recording itself](#taking-repeating-sounds-out-of-the-mix): the user called its first version "not alike
-at all", its second "a bit better", and the other attempt the better one.
+at all", its second "a bit better", and the other attempt the better one. A third track, a 47-second drop at 98 BPM
+with a growl bass, added [timbre that changes every few sixteenths](#when-the-timbre-changes-every-few-sixteenths): a
+draft was "far from the original" and the version after it, at a mean band error of 2.0 dB, "not alike at all"; rebuilt
+cell by cell, "the bass is more or less similar".
 
 ## The lesson: averages do not hear what the user hears
 
@@ -39,6 +42,8 @@ into stereo (the two sections on wrong notes and different synths below).
 5. **Project** with `fl_write_project`, without a master.
 6. **Master and balance** together: `fl_render_stems`, `audio_balance`, then write the project with both.
 7. `fl_render_project`, then `audio_compare` with a picture of every section. Recheck each changed part in the mix.
+   Per bar, also the level per band in every 1/32 and the onsets against the original: a balanced mix can still have
+   its sounds in the wrong cells.
 8. Show the user early, ask which sound is furthest off and in which bar.
 
 ## Checks for one sound
@@ -93,6 +98,32 @@ a measurement from the full mix as an estimate.
 - Keep a fixed set of exposed notes, dense bars and transitions for each revision. Compare against the previous
   render on each of them. Adding unison helped one bass passage and hurt the return, which needed its own patch.
   Report where differences remain. A lower spectral error alone cannot establish an identical sound.
+
+## When the timbre changes every few sixteenths
+
+In the 98 BPM drop the growl was one patch fitted to one window, the dark middle of an even bar, and played everywhere.
+Its strongest line in the recording, A4 at 429-447 Hz over F#4 and the D1 sub, was not in it at all: the patch had F#4
+alone. Two things found that, each one short script: the peaks of the growl's own cells, and a table of nine octave
+bands per 1/32 cell, bar by bar, against the original.
+
+- **Cells.** The cells of the drop, shape over 120 Hz-16 kHz plus level, fell into eight timbres in a two-bar scheme
+  that repeats with variations (k-means: 4.1 dB rms at 4 groups, 3.4 at 8, 3.2 at 10). Bright with alternating pulses
+  at the start of odd bars, darker and peakier mid-bar, mid and highs silent for a sixteenth after the first kick of
+  even bars, the growl off after the snare on 12.
+- **One patch per timbre**, fitted on all its cells, with the carriers placed at the measured peaks rather than
+  searched: 0.7-1.8 dB on the bands. Notes follow the cell map; a kick or snare cell takes the timbre of the next.
+- **Level per note** from the cell's level in the original, a new note where it moves over 2.5 dB. Serum's velocity,
+  routed at 100 to the `level_out` of a last `utils` set to 0, gave 40 log10 of itself: -12 dB per halving.
+- **What counted.** The cell map alone left the mean cell error where it was, 5.30 dB against 5.26 for the old version.
+  Level per note and a snare without its tail brought 4.99, own timbres for a zap, the hits after the snare and the
+  gated fill 4.13. In the first of these the user heard the first half of the drop as closer, the second as "more or
+  less similar".
+- **Traps.** The fit ignores level, so the patches needed -6 to +68 dB to reach one level, and `audio_balance` called
+  the quiet ones "hardly heard" instead of raising them: level each with `build.amplify()` first. Floor both sides of the cell table at
+  45 dB under the band's top; unfloored, the silences of the new version scored it 8.1 dB against 6.6 for the old.
+  Clusters go by shape, not pitch: a part-B timbre, an octave up, landed in a part-A zap, and the user heard that half
+  as further off. A group read as the snare's tail was a hit in another bar. The snare's reverb and 0.77 s noise decay
+  filled 250-500 Hz after every hit, where the recording is silent below 4 kHz after about 115 ms.
 
 ## What to measure against
 
